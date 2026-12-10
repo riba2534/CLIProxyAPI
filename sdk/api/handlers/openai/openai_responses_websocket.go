@@ -319,11 +319,19 @@ func queueResponsesWebsocketKeepAliveInterval(intervals chan time.Duration, inte
 	intervals <- interval
 }
 
+// responsesWebsocketTerminalWriteWait bounds how long a terminal close waits for
+// an in-flight downstream data write to finish.
+const responsesWebsocketTerminalWriteWait = 5 * time.Second
+
 // lockForTerminalWrite acquires writeMu for a terminal error or close frame.
 // When a keepalive Ping holds writeMu, it returns false so the caller can
 // hard-close the connection and interrupt a blocked Ping write. When a data
 // write holds writeMu, it waits for the in-flight frame to finish so the
 // terminal payload and close frame are not dropped to an abnormal 1006 close.
+// That wait is bounded: a client that stops reading fills its receive window and
+// blocks conn.WriteMessage without end, so after responsesWebsocketTerminalWriteWait
+// this returns false and the caller hard-closes the connection, which releases
+// the stalled write together with the session and upstream stream it holds.
 func (w *responsesWebsocketWriter) lockForTerminalWrite() bool {
 	if w.writeMu.TryLock() {
 		return true
@@ -331,8 +339,32 @@ func (w *responsesWebsocketWriter) lockForTerminalWrite() bool {
 	if w.pinging.Load() {
 		return false
 	}
-	w.writeMu.Lock()
-	return true
+
+	// settled hands writeMu to whichever side wins the swap: the locker
+	// goroutine keeps the mutex only while the wait below is still running.
+	var settled atomic.Bool
+	locked := make(chan struct{})
+	go func() {
+		w.writeMu.Lock()
+		if !settled.CompareAndSwap(false, true) {
+			w.writeMu.Unlock()
+			return
+		}
+		close(locked)
+	}()
+
+	timer := time.NewTimer(responsesWebsocketTerminalWriteWait)
+	defer timer.Stop()
+	select {
+	case <-locked:
+		return true
+	case <-timer.C:
+		if settled.CompareAndSwap(false, true) {
+			return false
+		}
+		<-locked
+		return true
+	}
 }
 
 func (w *responsesWebsocketWriter) closeWithCloseFrame(closeCode int, closeReason string) (bool, error) {
