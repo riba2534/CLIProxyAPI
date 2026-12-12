@@ -669,7 +669,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			return
 		}
 		if errScan != nil && !seenDone {
-			if terminalDelivered && openAICompatIsContextCancelErr(ctx, errScan) {
+			if terminalDelivered && isContextCancelErr(ctx, errScan) {
 				return
 			}
 			helps.RecordAPIResponseError(ctx, e.cfg, errScan)
@@ -848,7 +848,7 @@ func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cl
 			}
 			if errRead != nil {
 				if errRead != io.EOF {
-					if streamCompleted && openAICompatIsContextCancelErr(ctx, errRead) {
+					if streamCompleted && isContextCancelErr(ctx, errRead) {
 						return
 					}
 					streamFailed = true
@@ -1019,7 +1019,12 @@ func openAICompatAuthHasRefreshToken(auth *cliproxyauth.Auth) bool {
 	return false
 }
 
-func openAICompatIsContextCancelErr(ctx context.Context, err error) bool {
+// isContextCancelErr reports whether err ended a stream because the request
+// context was canceled. A canceled context can carry any cause, and net/http
+// surfaces that cause verbatim on HTTP/1.1 reads instead of context.Canceled,
+// so the cause is matched too. A deadline leaves ctx.Err() as
+// context.DeadlineExceeded and stays a failure.
+func isContextCancelErr(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
 	}

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -41,10 +42,24 @@ const (
 	metaTerminalDisconnectCompleted = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"muse-wonder-1.0\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
 )
 
-// The upstream keeps the body open after the written events, as Meta does
-// while it still has to send response.subscription_usage. A Claude client
-// cancels once it sees cancelAfter.
+const (
+	metaTerminalDisconnectClaudePayload    = `{"model":"muse-wonder-1.0","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hello"}]}`
+	metaTerminalDisconnectResponsesPayload = `{"model":"muse-wonder-1.0","input":"hi","stream":true}`
+)
+
+// A Claude client cancels once it sees cancelAfter.
 func runMetaClaudeDisconnect(t *testing.T, upstreamSSE, cancelAfter string) usage.Record {
+	t.Helper()
+	return runMetaDisconnect(t, sdktranslator.FormatClaude, metaTerminalDisconnectClaudePayload, upstreamSSE, cancelAfter, nil)
+}
+
+// runMetaDisconnect cancels the execution context once cancelAfter reaches the
+// client. The upstream keeps the body open after the written events, as Meta
+// does while it still has to send response.subscription_usage. A nil cause
+// cancels with context.Canceled, as an HTTP client disconnect does; the
+// Responses WebSocket reader instead cancels with the downstream close error
+// as the cause.
+func runMetaDisconnect(t *testing.T, format sdktranslator.Format, payload, upstreamSSE, cancelAfter string, cause error) usage.Record {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -70,29 +85,44 @@ func runMetaClaudeDisconnect(t *testing.T, upstreamSSE, cancelAfter string) usag
 		usage.RegisterNamedPlugin(t.Name(), metaTerminalDisconnectUsageNoop{})
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(context.Canceled)
 	result, errExecute := NewMetaExecutor(&config.Config{}).ExecuteStream(ctx, auth, cliproxyexecutor.Request{
 		Model:   "muse-wonder-1.0",
-		Payload: []byte(`{"model":"muse-wonder-1.0","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hello"}]}`),
+		Payload: []byte(payload),
 	}, cliproxyexecutor.Options{
-		SourceFormat: sdktranslator.FormatClaude,
+		SourceFormat: format,
 		Stream:       true,
 	})
 	if errExecute != nil {
 		t.Fatalf("ExecuteStream() error = %v", errExecute)
 	}
 
+	// Cancel only once the SSE frame carrying cancelAfter has been delivered in
+	// full, and keep draining afterwards as the downstream forwarder does. The
+	// Claude translator emits a whole frame per chunk, while the Responses
+	// passthrough emits the data line and its blank separator separately;
+	// cancelling mid-frame would end the stream on a send nobody is waiting for
+	// instead of on the upstream body read.
 	canceled := false
+	frameOpen := false
 	for chunk := range result.Chunks {
+		if canceled {
+			continue
+		}
 		if chunk.Err != nil {
 			t.Fatalf("unexpected stream error before cancellation: %v", chunk.Err)
 		}
-		if strings.Contains(string(chunk.Payload), cancelAfter) {
-			canceled = true
-			cancel()
-			break
+		delivered := string(chunk.Payload)
+		if !frameOpen && !strings.Contains(delivered, cancelAfter) {
+			continue
 		}
+		if frameOpen || strings.HasSuffix(delivered, "\n\n") {
+			canceled = true
+			cancel(cause)
+			continue
+		}
+		frameOpen = true
 	}
 	if !canceled {
 		t.Fatalf("stream ended before %q", cancelAfter)
@@ -124,6 +154,86 @@ func TestMetaStream_ClientDisconnectBeforeTerminalEventIsFailed(t *testing.T) {
 	}
 	if record.Fail.StatusCode != clienterror.StatusClientClosedRequest {
 		t.Fatalf("Fail.StatusCode = %d, want %d", record.Fail.StatusCode, clienterror.StatusClientClosedRequest)
+	}
+}
+
+// metaTerminalDisconnectNormalClose is the cause the Responses WebSocket
+// reader cancels with when the client closes normally. The Meta transport is
+// HTTP/1.1-only, and net/http surfaces that cause verbatim as the body read
+// error instead of context.Canceled.
+func metaTerminalDisconnectNormalClose() error {
+	return &websocket.CloseError{Code: websocket.CloseNormalClosure, Text: "done"}
+}
+
+func TestMetaStream_WebsocketNormalCloseAfterTerminalEventIsNotFailed(t *testing.T) {
+	record := runMetaDisconnect(t, sdktranslator.FormatOpenAIResponse, metaTerminalDisconnectResponsesPayload,
+		metaTerminalDisconnectDelta+metaTerminalDisconnectCompleted, "response.completed", metaTerminalDisconnectNormalClose())
+	if record.Failed {
+		t.Fatalf("usage record marked failed: status=%d body=%q", record.Fail.StatusCode, record.Fail.Body)
+	}
+	if record.Detail.InputTokens != 10 || record.Detail.OutputTokens != 5 {
+		t.Fatalf("reported usage = %+v, want input 10 output 5", record.Detail)
+	}
+}
+
+func TestMetaStream_WebsocketNormalCloseBeforeTerminalEventIsFailed(t *testing.T) {
+	record := runMetaDisconnect(t, sdktranslator.FormatOpenAIResponse, metaTerminalDisconnectResponsesPayload,
+		metaTerminalDisconnectDelta, "response.output_text.delta", metaTerminalDisconnectNormalClose())
+	if !record.Failed {
+		t.Fatal("usage record not marked failed")
+	}
+}
+
+// A deadline is not a client disconnect: it leaves ctx.Err() as
+// context.DeadlineExceeded, so the turn stays a failure even once the terminal
+// event has been delivered.
+func TestMetaStream_DeadlineAfterTerminalEventIsFailed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, metaTerminalDisconnectDelta+metaTerminalDisconnectCompleted)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	auth := &cliproxyauth.Auth{
+		ID:       t.Name(),
+		Provider: "meta",
+		Attributes: map[string]string{
+			"api_key":  "meta-token",
+			"base_url": server.URL,
+		},
+	}
+	capture := &metaTerminalDisconnectUsageCapture{authID: auth.ID, records: make(chan usage.Record, 1)}
+	usage.RegisterNamedPlugin(t.Name(), capture)
+	t.Cleanup(func() {
+		usage.RegisterNamedPlugin(t.Name(), metaTerminalDisconnectUsageNoop{})
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	result, errExecute := NewMetaExecutor(&config.Config{}).ExecuteStream(ctx, auth, cliproxyexecutor.Request{
+		Model:   "muse-wonder-1.0",
+		Payload: []byte(metaTerminalDisconnectResponsesPayload),
+	}, cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatOpenAIResponse,
+		Stream:       true,
+	})
+	if errExecute != nil {
+		t.Fatalf("ExecuteStream() error = %v", errExecute)
+	}
+	for range result.Chunks {
+	}
+
+	select {
+	case record := <-capture.records:
+		if !record.Failed {
+			t.Fatal("usage record not marked failed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for usage record")
 	}
 }
 
