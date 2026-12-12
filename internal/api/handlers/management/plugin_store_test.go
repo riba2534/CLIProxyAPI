@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"html"
 	"io"
 	"net/http"
@@ -16,10 +15,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/pluginstore"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginstore"
 )
 
 func TestListPluginStoreMergesInstalledStatus(t *testing.T) {
@@ -77,6 +78,35 @@ func TestListPluginStoreMergesInstalledStatus(t *testing.T) {
 	}
 	if entry.Path == "" {
 		t.Fatal("path is empty")
+	}
+}
+
+func TestPluginStoreDirectManifestPinsRequestedVersionArtifacts(t *testing.T) {
+	plugin := pluginstore.Plugin{
+		ID: "sample", Name: "Sample", Description: "Sample plugin", Author: "tester", Version: "1.0.0",
+		Install: pluginstore.InstallPlan{Type: pluginstore.InstallTypeDirect, Artifacts: []pluginstore.Artifact{{
+			GOOS: "linux", GOARCH: "amd64", URL: "https://downloads.example/sample-1.0.0.zip",
+			SHA256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", Size: 100,
+		}}},
+		Versions: []pluginstore.Version{{
+			Version: "0.9.0",
+			Install: pluginstore.InstallPlan{Type: pluginstore.InstallTypeDirect, Artifacts: []pluginstore.Artifact{{
+				GOOS: "linux", GOARCH: "amd64", URL: "https://downloads.example/sample-0.9.0.zip",
+				SHA256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", Size: 90,
+			}}},
+		}},
+	}
+
+	manifest, errManifest := pluginStoreDirectManifest(pluginstore.DefaultSource(), plugin, "0.9.0")
+	if errManifest != nil {
+		t.Fatalf("pluginStoreDirectManifest() error = %v", errManifest)
+	}
+	if manifest.Version != "0.9.0" || len(manifest.Install.Artifacts) != 1 {
+		t.Fatalf("manifest = %#v, want pinned historical version artifact", manifest)
+	}
+	artifact := manifest.Install.Artifacts[0]
+	if artifact.URL != "https://downloads.example/sample-0.9.0.zip" || artifact.Size != 90 {
+		t.Fatalf("artifact = %#v, want historical 0.9.0 artifact", artifact)
 	}
 }
 
@@ -211,7 +241,12 @@ func TestListPluginStoreEscapesRegistryStrings(t *testing.T) {
 					"logo": "<svg onload=alert(1)>",
 					"homepage": "https://example.com/?q=<x>",
 					"license": "<b>MIT</b>",
-					"tags": ["<provider>", "safe & sound"]
+					"tags": ["<provider>", "safe & sound"],
+					"locales": {
+						"zh-CN": {
+							"description": "<b>中文描述</b>"
+						}
+					}
 				}]
 			}`),
 		},
@@ -249,6 +284,70 @@ func TestListPluginStoreEscapesRegistryStrings(t *testing.T) {
 		entry.Tags[1] != html.EscapeString("safe & sound") {
 		t.Fatalf("tags = %#v, want escaped strings", entry.Tags)
 	}
+	if entry.Locales["zh-CN"].Description != html.EscapeString("<b>中文描述</b>") {
+		t.Fatalf("locales = %#v, want escaped zh-CN description", entry.Locales)
+	}
+}
+
+func TestListPluginStorePassesThroughLocales(t *testing.T) {
+	t.Parallel()
+
+	h := &Handler{
+		cfg: &config.Config{
+			Plugins: config.PluginsConfig{
+				Enabled: true,
+				Dir:     t.TempDir(),
+			},
+		},
+		configFilePath:         writeTestConfigFile(t),
+		pluginStoreRegistryURL: "https://registry.example/registry.json",
+		pluginStoreHTTPClient: fakePluginStoreHTTPClient{
+			"https://registry.example/registry.json": []byte(`{
+				"schema_version": 1,
+				"plugins": [{
+					"id": "sample-provider",
+					"name": "Sample Provider",
+					"description": "Adds sample provider support.",
+					"author": "author-name",
+					"version": "0.1.0",
+					"repository": "https://github.com/author-name/cliproxy-sample-provider-plugin",
+					"tags": ["provider"],
+					"locales": {
+						"zh-CN": {
+							"description": "增加示例提供商支持。"
+						},
+						"ja": {
+							"description": "サンプルプロバイダーを追加します。"
+						}
+					}
+				}]
+			}`),
+		},
+	}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v8/management/plugins/store", nil)
+
+	h.ListPluginStore(c)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	var body pluginStoreListResponse
+	if errDecode := json.Unmarshal(rec.Body.Bytes(), &body); errDecode != nil {
+		t.Fatalf("Unmarshal() error = %v; body=%s", errDecode, rec.Body.String())
+	}
+	if len(body.Plugins) != 1 {
+		t.Fatalf("plugins len = %d, want 1", len(body.Plugins))
+	}
+	entry := body.Plugins[0]
+	if entry.Description != "Adds sample provider support." {
+		t.Fatalf("description = %q, want English description", entry.Description)
+	}
+	if entry.Locales["zh-CN"].Description != "增加示例提供商支持。" || entry.Locales["ja"].Description != "サンプルプロバイダーを追加します。" {
+		t.Fatalf("locales = %#v, want passthrough zh-CN and ja locales", entry.Locales)
+	}
 }
 
 func TestListPluginStoreShowsLatestReleaseVersionAndCaches(t *testing.T) {
@@ -272,6 +371,7 @@ func TestListPluginStoreShowsLatestReleaseVersionAndCaches(t *testing.T) {
 		pluginStoreRegistryURL: "https://registry.example/registry.json",
 		pluginStoreHTTPClient:  httpClient,
 	}
+	h.cfg.Plugins.Dir = writeManagementPluginFile(t, "sample-provider")
 
 	listOnce := func() pluginStoreListResponse {
 		rec := httptest.NewRecorder()
@@ -300,6 +400,74 @@ func TestListPluginStoreShowsLatestReleaseVersionAndCaches(t *testing.T) {
 	releaseCalls := httpClient.count("https://api.github.com/repos/author-name/cliproxy-sample-provider-plugin/releases/latest")
 	if releaseCalls != 1 {
 		t.Fatalf("latest release fetched %d times, want 1 (cached)", releaseCalls)
+	}
+}
+
+func TestListPluginStoreRefreshQueryBypassesCache(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	httpClient := &countingPluginStoreHTTPClient{responses: fakePluginStoreHTTPClient{
+		"https://registry.example/registry.json": registryJSON(t),
+		"https://api.github.com/repos/author-name/cliproxy-sample-provider-plugin/releases/latest": []byte(`{
+			"tag_name": "v0.1.0",
+			"assets": []
+		}`),
+	}}
+	h := &Handler{
+		cfg: &config.Config{
+			Plugins: config.PluginsConfig{
+				Enabled: true,
+				Dir:     writeManagementPluginFile(t, "sample-provider-v0.1.0"),
+			},
+		},
+		configFilePath:         writeTestConfigFile(t),
+		pluginStoreRegistryURL: "https://registry.example/registry.json",
+		pluginStoreHTTPClient:  httpClient,
+		pluginReleases:         pluginReleaseCache{nowFunc: func() time.Time { return now }},
+	}
+
+	listWithQuery := func(query string) pluginStoreListResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v8/management/plugins/store"+query, nil)
+		h.ListPluginStore(c)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
+		}
+		var body pluginStoreListResponse
+		if errDecode := json.Unmarshal(rec.Body.Bytes(), &body); errDecode != nil {
+			t.Fatalf("Unmarshal() error = %v; body=%s", errDecode, rec.Body.String())
+		}
+		return body
+	}
+
+	body := listWithQuery("")
+	if body.Plugins[0].Version != "0.1.0" || body.Plugins[0].UpdateAvailable {
+		t.Fatalf("initial plugin = %#v, want 0.1.0 without update", body.Plugins[0])
+	}
+
+	httpClient.mu.Lock()
+	httpClient.responses["https://api.github.com/repos/author-name/cliproxy-sample-provider-plugin/releases/latest"] = []byte(`{
+		"tag_name": "v0.2.0",
+		"assets": []
+	}`)
+	httpClient.mu.Unlock()
+
+	now = now.Add(pluginReleaseRefreshFloor)
+	body = listWithQuery("?refresh=false")
+	if body.Plugins[0].Version != "0.1.0" || body.Plugins[0].UpdateAvailable {
+		t.Fatalf("refresh=false plugin = %#v, want cached 0.1.0", body.Plugins[0])
+	}
+
+	body = listWithQuery("?refresh=true")
+	if body.Plugins[0].Version != "0.2.0" || !body.Plugins[0].UpdateAvailable {
+		t.Fatalf("refresh=true plugin = %#v, want refreshed 0.2.0 with update_available=true", body.Plugins[0])
+	}
+	releaseCalls := httpClient.count("https://api.github.com/repos/author-name/cliproxy-sample-provider-plugin/releases/latest")
+	if releaseCalls != 2 {
+		t.Fatalf("latest release fetched %d times, want 2", releaseCalls)
 	}
 }
 
@@ -428,10 +596,10 @@ func TestListPluginStoreMatchesInstalledStatusToManifestSource(t *testing.T) {
 			},
 		},
 		configFilePath: writeTestConfigFile(t),
-		pluginStoreHTTPClient: fakePluginStoreHTTPClient{
+		pluginStoreHTTPClient: &countingPluginStoreHTTPClient{responses: fakePluginStoreHTTPClient{
 			pluginstore.DefaultRegistryURL: registryJSON(t),
 			communityURL:                   thirdPartySampleRegistryJSON(t),
-		},
+		}},
 	}
 
 	rec := httptest.NewRecorder()
@@ -476,6 +644,13 @@ func TestListPluginStoreMatchesInstalledStatusToManifestSource(t *testing.T) {
 	community := entries[communitySourceID]
 	if community.InstalledSourceID != pluginstore.DefaultSourceID || community.InstallSourceStatus != "different" || community.UpdateAvailable {
 		t.Fatalf("community entry = %#v, want different source without update", community)
+	}
+	httpClient := h.pluginStoreHTTPClient.(*countingPluginStoreHTTPClient)
+	if calls := httpClient.count("https://api.github.com/repos/author-name/cliproxy-sample-provider-plugin/releases/latest"); calls != 1 {
+		t.Fatalf("installed source release calls = %d, want 1", calls)
+	}
+	if calls := httpClient.count("https://api.github.com/repos/community/cliproxy-sample-provider-plugin/releases/latest"); calls != 0 {
+		t.Fatalf("different source release calls = %d, want 0", calls)
 	}
 }
 
@@ -887,11 +1062,11 @@ func TestInstallPluginFromStoreInstallsDirectArtifact(t *testing.T) {
 	if manifest.SchemaVersion != pluginstore.SchemaVersionV2 || manifest.InstallType() != pluginstore.InstallTypeDirect || manifest.Version != "0.4.0" {
 		t.Fatalf("store manifest = %#v, want direct schema v2 0.4.0", manifest)
 	}
-	if manifest.SourceURL != "https://registry.example/registry.json" || len(manifest.Install.Artifacts) != 0 {
-		t.Fatalf("store manifest source/artifacts = %q/%d, want source URL without artifacts", manifest.SourceURL, len(manifest.Install.Artifacts))
+	if manifest.SourceURL != "https://registry.example/registry.json" || len(manifest.Install.Artifacts) == 0 {
+		t.Fatalf("store manifest source/artifacts = %q/%d, want source URL with pinned artifacts", manifest.SourceURL, len(manifest.Install.Artifacts))
 	}
-	if raw := marshalPluginRaw(t, h.cfg.Plugins.Configs["sample-provider"]); strings.Contains(raw, "artifacts:") {
-		t.Fatalf("direct store manifest should not persist artifacts:\n%s", raw)
+	if raw := marshalPluginRaw(t, h.cfg.Plugins.Configs["sample-provider"]); !strings.Contains(raw, "artifacts:") {
+		t.Fatalf("direct store manifest should persist pinned artifacts:\n%s", raw)
 	}
 }
 
@@ -947,8 +1122,11 @@ func TestInstallPluginFromStoreHonorsDirectQueryVersion(t *testing.T) {
 		t.Fatalf("installed file = %q, want direct-history-data", data)
 	}
 	manifest := pluginStoreManifestFromConfig(t, h.cfg.Plugins.Configs["sample-provider"])
-	if manifest.Version != "0.3.0" || manifest.InstallType() != pluginstore.InstallTypeDirect || len(manifest.Install.Artifacts) != 0 {
-		t.Fatalf("store manifest = %#v, want source-backed direct 0.3.0", manifest)
+	if manifest.Version != "0.3.0" || manifest.InstallType() != pluginstore.InstallTypeDirect || len(manifest.Install.Artifacts) != 1 {
+		t.Fatalf("store manifest = %#v, want pinned direct 0.3.0", manifest)
+	}
+	if manifest.Install.Artifacts[0].URL != versionArtifactURL {
+		t.Fatalf("store manifest artifact = %#v, want requested version URL", manifest.Install.Artifacts[0])
 	}
 }
 

@@ -6,8 +6,9 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"time"
 
-	internalpluginstore "github.com/router-for-me/CLIProxyAPI/v7/internal/pluginstore"
+	internalpluginstore "github.com/router-for-me/CLIProxyAPI/v8/internal/pluginstore"
 )
 
 const (
@@ -29,11 +30,14 @@ const (
 	AuthTypeBasic       = internalpluginstore.AuthTypeBasic
 	AuthTypeHeader      = internalpluginstore.AuthTypeHeader
 	AuthTypeGitHubToken = internalpluginstore.AuthTypeGitHubToken
+
+	PluginSyncSchemaVersion = internalpluginstore.PluginSyncSchemaVersion
 )
 
 type Source = internalpluginstore.Source
 type Registry = internalpluginstore.Registry
 type Plugin = internalpluginstore.Plugin
+type PluginLocale = internalpluginstore.PluginLocale
 type Version = internalpluginstore.Version
 type Release = internalpluginstore.Release
 type ReleaseAsset = internalpluginstore.ReleaseAsset
@@ -44,6 +48,11 @@ type Artifact = internalpluginstore.Artifact
 type Platform = internalpluginstore.Platform
 type Manifest = internalpluginstore.Manifest
 type AuthConfig = internalpluginstore.AuthConfig
+type Secret = internalpluginstore.Secret
+type ResolvedAuthConfig = internalpluginstore.ResolvedAuthConfig
+type PluginSyncRequest = internalpluginstore.PluginSyncRequest
+type PluginSyncItem = internalpluginstore.PluginSyncItem
+type PluginSyncResponse = internalpluginstore.PluginSyncResponse
 
 type HTTPDoer interface {
 	Do(*http.Request) (*http.Response, error)
@@ -70,12 +79,47 @@ func NewClientWithAuth(httpClient HTTPDoer, registryURL string, auth []AuthConfi
 	}}
 }
 
+func NewClientWithResolvedAuth(httpClient HTTPDoer, registryURL string, auth []ResolvedAuthConfig) Client {
+	return NewClientWithResolvedAuthExpiry(httpClient, registryURL, auth, time.Time{})
+}
+
+func NewClientWithResolvedAuthExpiry(httpClient HTTPDoer, registryURL string, auth []ResolvedAuthConfig, expiresAt time.Time) Client {
+	return Client{inner: internalpluginstore.Client{
+		HTTPClient:            httpClient,
+		RegistryURL:           strings.TrimSpace(registryURL),
+		ResolvedAuth:          auth,
+		ResolvedAuthExpiresAt: expiresAt,
+	}}
+}
+
+// WithNetworkScope returns a copy with the given proxy/egress identity for shared
+// GitHub API cooldowns. Use the same scope for clients with the same egress and
+// credentials; an empty scope denotes direct connections. This does not configure
+// the HTTP transport, which must use the corresponding proxy/egress separately.
+func (c Client) WithNetworkScope(networkScope string) Client {
+	c.inner.NetworkScope = strings.TrimSpace(networkScope)
+	return c
+}
+
+func (c *Client) ClearAuth() {
+	if c == nil {
+		return
+	}
+	internalpluginstore.ClearResolvedAuthConfigs(c.inner.ResolvedAuth)
+	c.inner.ResolvedAuth = nil
+	c.inner.ResolvedAuthExpiresAt = time.Time{}
+}
+
 func DefaultSource() Source {
 	return internalpluginstore.DefaultSource()
 }
 
 func NormalizeSources(registryURLs []string) ([]Source, error) {
 	return internalpluginstore.NormalizeSources(registryURLs)
+}
+
+func NormalizePluginLocales(locales map[string]PluginLocale) map[string]PluginLocale {
+	return internalpluginstore.NormalizePluginLocales(locales)
 }
 
 func SourceID(registryURL string) string {
@@ -98,8 +142,28 @@ func PluginArtifacts(plugin Plugin) []Artifact {
 	return internalpluginstore.PluginArtifacts(plugin)
 }
 
+func SelectArtifact(plan InstallPlan, goos string, goarch string) (Artifact, error) {
+	return internalpluginstore.SelectArtifact(plan, goos, goarch)
+}
+
+func GitHubRepositoryParts(repository string) (string, string, error) {
+	return internalpluginstore.GitHubRepositoryParts(repository)
+}
+
 func NormalizeAuthConfigs(auth []AuthConfig) []AuthConfig {
 	return internalpluginstore.NormalizeAuthConfigs(auth)
+}
+
+func ClearResolvedAuthConfigs(auth []ResolvedAuthConfig) {
+	internalpluginstore.ClearResolvedAuthConfigs(auth)
+}
+
+func ResolvedAuthForRequest(auth []ResolvedAuthConfig, requestURL string, kind string) (ResolvedAuthConfig, bool) {
+	return internalpluginstore.ResolvedAuthForRequest(auth, requestURL, kind)
+}
+
+func ValidateResolvedAuthConfig(auth ResolvedAuthConfig) error {
+	return internalpluginstore.ValidateResolvedAuthConfig(auth)
 }
 
 func AuthConfigured(auth []AuthConfig, requestURL string, kind string) bool {

@@ -2,12 +2,13 @@ package pluginhost
 
 import (
 	"context"
+	"fmt"
 
-	internalconfig "github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	internalpluginhost "github.com/router-for-me/CLIProxyAPI/v7/internal/pluginhost"
-	internalregistry "github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
-	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	internalpluginhost "github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	internalregistry "github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"gopkg.in/yaml.v3"
 )
 
@@ -58,6 +59,9 @@ type RegisteredPluginInfo = internalpluginhost.RegisteredPluginInfo
 // RegisteredPluginMenu describes a plugin-owned resource menu entry.
 type RegisteredPluginMenu = internalpluginhost.RegisteredPluginMenu
 
+// AuthProviderEntry describes user-facing display metadata for one OAuth login entry.
+type AuthProviderEntry = pluginapi.AuthProviderEntry
+
 // Host wraps the internal plugin host behind a public SDK surface.
 type Host struct {
 	inner *internalpluginhost.Host
@@ -79,23 +83,34 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg RuntimeConfig) {
 
 // ShutdownAll unloads every active plugin.
 func (h *Host) ShutdownAll() {
+	h.ShutdownAllContext(context.Background())
+}
+
+// ShutdownAllContext detaches every active plugin and bounds waiting for active calls by ctx.
+func (h *Host) ShutdownAllContext(ctx context.Context) {
 	if h == nil || h.inner == nil {
 		return
 	}
-	h.inner.ShutdownAll()
+	h.inner.ShutdownAllContext(ctx)
 }
 
-// PluginBusy reports whether a plugin dynamic library is loaded or being loaded.
+// PluginBusy reports whether a plugin is active in the host runtime or being loaded.
 func (h *Host) PluginBusy(id string) bool {
 	return h != nil && h.inner != nil && h.inner.PluginBusy(id)
 }
 
-// UnloadPlugin removes one plugin from the active runtime and closes its dynamic library.
+// UnloadPlugin removes one plugin from the active runtime.
+// The plugin image itself stays mapped for the lifetime of the process.
 func (h *Host) UnloadPlugin(id string) bool {
+	return h.UnloadPluginContext(context.Background(), id)
+}
+
+// UnloadPluginContext detaches one plugin and bounds waiting for active calls by ctx.
+func (h *Host) UnloadPluginContext(ctx context.Context, id string) bool {
 	if h == nil || h.inner == nil {
 		return false
 	}
-	return h.inner.UnloadPlugin(id)
+	return h.inner.UnloadPluginContext(ctx, id)
 }
 
 // ParseAuth lets plugin auth providers parse a credential payload.
@@ -114,6 +129,14 @@ func (h *Host) ParseAuths(ctx context.Context, req pluginapi.AuthParseRequest) (
 	return h.inner.ParseAuths(ctx, req)
 }
 
+// ParseAuthsWithDefaultAuthDir parses plugin auth records using defaultAuthDir when AuthData.ID is empty.
+func (h *Host) ParseAuthsWithDefaultAuthDir(ctx context.Context, req pluginapi.AuthParseRequest, defaultAuthDir string) ([]*coreauth.Auth, bool, error) {
+	if h == nil || h.inner == nil {
+		return nil, false, nil
+	}
+	return h.inner.ParseAuthsWithDefaultAuthDir(ctx, req, defaultAuthDir)
+}
+
 // ModelsForAuth lets plugin model providers discover auth-bound models.
 func (h *Host) ModelsForAuth(ctx context.Context, auth *coreauth.Auth) AuthModelResult {
 	if h == nil || h.inner == nil {
@@ -127,6 +150,14 @@ func (h *Host) ModelsForAuth(ctx context.Context, auth *coreauth.Auth) AuthModel
 		Handled:  result.Handled,
 		Err:      result.Err,
 	}
+}
+
+// StaticExecutorModels reads a plugin's static catalog without registering request routes.
+func (h *Host) StaticExecutorModels(ctx context.Context, id, version string) ([]ModelInfo, error) {
+	if h == nil || h.inner == nil {
+		return nil, fmt.Errorf("plugin host is unavailable")
+	}
+	return h.inner.StaticExecutorModels(ctx, id, version)
 }
 
 // ModelsForProvider returns static models registered for a provider by plugins.
@@ -145,17 +176,30 @@ func (h *Host) RefreshAuth(ctx context.Context, auth *coreauth.Auth) (*coreauth.
 	return h.inner.RefreshAuth(ctx, auth)
 }
 
+// AuthProviderIdentifiers returns the provider identifiers handled by active auth-provider plugins.
+func (h *Host) AuthProviderIdentifiers() []string {
+	if h == nil || h.inner == nil {
+		return nil
+	}
+	return h.inner.AuthProviderIdentifiers()
+}
+
 // HasAuthProvider reports whether an active plugin handles provider auth for provider.
 func (h *Host) HasAuthProvider(provider string) bool {
 	return h != nil && h.inner != nil && h.inner.HasAuthProvider(provider)
 }
 
+// SameAuthProvider reports whether two provider keys belong to the same active auth-provider plugin.
+func (h *Host) SameAuthProvider(providerA, providerB string) bool {
+	return h != nil && h.inner != nil && h.inner.SameAuthProvider(providerA, providerB)
+}
+
 // StartLogin starts a provider login flow through an active auth-provider plugin.
-func (h *Host) StartLogin(ctx context.Context, provider string, baseURL string) (pluginapi.AuthLoginStartResponse, bool, error) {
+func (h *Host) StartLogin(ctx context.Context, provider string, baseURL string, metadata ...map[string]any) (pluginapi.AuthLoginStartResponse, bool, error) {
 	if h == nil || h.inner == nil {
 		return pluginapi.AuthLoginStartResponse{}, false, nil
 	}
-	return h.inner.StartLogin(ctx, provider, baseURL)
+	return h.inner.StartLogin(ctx, provider, baseURL, metadata...)
 }
 
 // PollLogin polls a provider login flow through an active auth-provider plugin.
@@ -185,6 +229,31 @@ func (h *Host) PickAuth(ctx context.Context, req pluginapi.SchedulerPickRequest)
 // HasScheduler reports whether any active plugin provides a scheduler.
 func (h *Host) HasScheduler() bool {
 	return h != nil && h.inner != nil && h.inner.HasScheduler()
+}
+
+// SchedulerWantsAcrossPriorities reports whether any active scheduler opted into receiving
+// candidates across all priority tiers.
+func (h *Host) SchedulerWantsAcrossPriorities() bool {
+	return h != nil && h.inner != nil && h.inner.SchedulerWantsAcrossPriorities()
+}
+
+// SchedulerWantsAllPriorityCandidates reports whether PickAuth needs candidates across all
+// priority tiers, including when multiple active schedulers may chain across excluded tiers.
+func (h *Host) SchedulerWantsAllPriorityCandidates() bool {
+	return h != nil && h.inner != nil && h.inner.SchedulerWantsAllPriorityCandidates()
+}
+
+// HasSchedulerContinuity reports whether the active scheduler supports bounded continuity evaluation.
+func (h *Host) HasSchedulerContinuity() bool {
+	return h != nil && h.inner != nil && h.inner.HasSchedulerContinuity()
+}
+
+// EvaluateSchedulerContinuity invokes the active scheduler plugin's Continuity callback.
+func (h *Host) EvaluateSchedulerContinuity(ctx context.Context, req pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error) {
+	if h == nil || h.inner == nil {
+		return pluginapi.SchedulerContinuityResponse{}, false, nil
+	}
+	return h.inner.EvaluateSchedulerContinuity(ctx, req)
 }
 
 // RegisteredPlugins returns active plugin metadata from the current runtime snapshot.
@@ -292,6 +361,7 @@ func registryModelToPluginModel(model *internalregistry.ModelInfo) ModelInfo {
 		SupportedInputModalities:   cloneStringSlice(model.SupportedInputModalities),
 		SupportedOutputModalities:  cloneStringSlice(model.SupportedOutputModalities),
 		Thinking:                   thinkingSupportToPlugin(model.Thinking),
+		SupportsDecisions:          model.SupportsDecisions,
 		UserDefined:                model.UserDefined,
 	}
 }
@@ -305,6 +375,7 @@ func thinkingSupportToPlugin(thinking *internalregistry.ThinkingSupport) *Thinki
 		Max:            thinking.Max,
 		ZeroAllowed:    thinking.ZeroAllowed,
 		DynamicAllowed: thinking.DynamicAllowed,
+		DisableType:    thinking.DisableType,
 		Levels:         cloneStringSlice(thinking.Levels),
 	}
 }

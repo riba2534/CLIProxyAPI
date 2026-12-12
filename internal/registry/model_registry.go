@@ -6,12 +6,16 @@ package registry
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	misc "github.com/router-for-me/CLIProxyAPI/v7/internal/misc"
+	"github.com/MoeForge/moego/json"
+	misc "github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -23,10 +27,33 @@ const (
 	DefaultClaudeMaxOutputTokens = 64000
 )
 
+// NativeCapabilities contains tri-state native capability metadata from the catalog.
+type NativeCapabilities struct {
+	// WebSearch reports explicit per-model support for native web search.
+	// nil means the catalog has not established support either way.
+	WebSearch *bool `json:"web_search,omitempty"`
+	// ToolSearch reports whether every credential behind a Home route can take
+	// Codex tool_search as Anthropic native tool search. Home computes it per
+	// route; nil means unknown and is treated as unsupported.
+	ToolSearch *bool `json:"tool_search,omitempty"`
+}
+
 // ModelInfo represents information about an available model
 type ModelInfo struct {
 	// ID is the unique identifier for the model
 	ID string `json:"id"`
+	// SourceModelID identifies the provider model behind this published route.
+	SourceModelID string `json:"-"`
+	// MetadataModelID identifies the catalog key used to resolve client metadata.
+	MetadataModelID string `json:"-"`
+	// OAuthAlias is the configured alias that produced this route, before adding any auth prefix.
+	OAuthAlias string `json:"-"`
+	// OAuthAliasSource is the exact published source of that alias, including any suffix.
+	OAuthAliasSource string `json:"-"`
+	// ExplicitThinking indicates thinking/reasoning configuration was explicitly configured for this model.
+	ExplicitThinking bool `json:"-"`
+	// ExplicitInputModalities indicates input modalities were explicitly configured for this model.
+	ExplicitInputModalities bool `json:"-"`
 	// Object type for the model (typically "model")
 	Object string `json:"object"`
 	// Created timestamp when the model was created
@@ -51,6 +78,9 @@ type ModelInfo struct {
 	SupportedGenerationMethods []string `json:"supportedGenerationMethods,omitempty"`
 	// ContextLength is the context window size
 	ContextLength int `json:"context_length,omitempty"`
+	// MaxContextLength is an explicit per-model context window override from configuration.
+	// It is carried internally for Codex client model catalog generation.
+	MaxContextLength int `json:"-"`
 	// MaxCompletionTokens is the maximum completion tokens
 	MaxCompletionTokens int `json:"max_completion_tokens,omitempty"`
 	// SupportedParameters lists supported parameters
@@ -62,6 +92,15 @@ type ModelInfo struct {
 	// SupportsWebSearch indicates this Antigravity model is listed by
 	// fetchAvailableModels.webSearchModelIds and can execute native googleSearch.
 	SupportsWebSearch bool `json:"supports_web_search,omitempty"`
+	// SupportsDecisions declares that this route accepts the Decisions protocol.
+	SupportsDecisions bool `json:"-"`
+
+	// SupportConfigurationUpdate reports internal support for configuration_update.
+	SupportConfigurationUpdate bool `json:"-"`
+
+	// NativeCapabilities contains internal, static per-model capability metadata.
+	// It is intentionally separate from Antigravity's dynamically probed capability.
+	NativeCapabilities *NativeCapabilities `json:"-"`
 
 	// Thinking holds provider-specific reasoning/thinking budget capabilities.
 	// This is optional and currently used for Gemini thinking budget normalization.
@@ -74,6 +113,10 @@ type ModelInfo struct {
 	// array (e.g., openai-compatibility.*.models[], *-api-key.models[]).
 	// UserDefined models have thinking configuration passed through without validation.
 	UserDefined bool `json:"-"`
+
+	// IsCompat enables compatibility handling for this configured API-key model.
+	// It is internal metadata and is not exposed in model listings.
+	IsCompat bool `json:"-"`
 }
 
 // ModelConfig holds optional runtime overrides for a model definition.
@@ -81,6 +124,25 @@ type ModelConfig struct {
 	// OverrideHeader forces upstream request headers when non-empty.
 	// Keys are header names (e.g. "user-agent"); values replace any existing header.
 	OverrideHeader map[string]string `json:"override_header,omitempty"`
+}
+
+// UnmarshalJSON loads internal capability metadata without exposing it
+// through ModelInfo's normal JSON serialization.
+func (m *ModelInfo) UnmarshalJSON(data []byte) error {
+	type modelInfoAlias ModelInfo
+	aux := struct {
+		*modelInfoAlias
+		SupportsDecisions          bool                `json:"supports_decisions"`
+		NativeCapabilities         *NativeCapabilities `json:"native_capabilities"`
+		SupportConfigurationUpdate bool                `json:"support_configuration_update"`
+	}{modelInfoAlias: (*modelInfoAlias)(m)}
+	if errUnmarshal := json.Unmarshal(data, &aux); errUnmarshal != nil {
+		return errUnmarshal
+	}
+	m.SupportsDecisions = aux.SupportsDecisions
+	m.NativeCapabilities = aux.NativeCapabilities
+	m.SupportConfigurationUpdate = aux.SupportConfigurationUpdate
+	return nil
 }
 
 type availableModelsCacheEntry struct {
@@ -99,9 +161,14 @@ type ThinkingSupport struct {
 	ZeroAllowed bool `json:"zero_allowed,omitempty" yaml:"zero-allowed,omitempty"`
 	// DynamicAllowed indicates whether -1 is a valid value (dynamic thinking budget).
 	DynamicAllowed bool `json:"dynamic_allowed,omitempty" yaml:"dynamic-allowed,omitempty"`
+	// DisableType is the Claude thinking.type sent when thinking is turned off.
+	// Empty means "disabled"; claude-sonnet-5-5 needs "between_tools".
+	DisableType string `json:"disable_type,omitempty" yaml:"disable-type,omitempty"`
 	// Levels defines discrete reasoning effort levels (e.g., "low", "medium", "high").
 	// When set, the model uses level-based reasoning instead of token budgets.
 	Levels []string `json:"levels,omitempty" yaml:"levels,omitempty"`
+	// Modes declares client work modes, not ordered reasoning effort levels.
+	Modes []string `json:"modes,omitempty" yaml:"modes,omitempty"`
 }
 
 // ModelRegistration tracks a model's availability
@@ -120,6 +187,9 @@ type ModelRegistration struct {
 	Providers map[string]int
 	// SuspendedClients tracks temporarily disabled clients keyed by client ID
 	SuspendedClients map[string]string
+	// SuspendedClientDeadlines records optional expiry deadlines for suspended clients.
+	// Clients without an entry (or with a zero deadline) stay suspended until resumed.
+	SuspendedClientDeadlines map[string]time.Time
 }
 
 // ModelRegistryHook provides optional callbacks for external integrations to track model list changes.
@@ -127,6 +197,11 @@ type ModelRegistration struct {
 type ModelRegistryHook interface {
 	OnModelsRegistered(ctx context.Context, provider, clientID string, models []*ModelInfo)
 	OnModelsUnregistered(ctx context.Context, provider, clientID string)
+}
+
+type clientModelCandidateEntry struct {
+	provider string
+	models   []*ModelInfo
 }
 
 // ModelRegistry manages the global registry of available models
@@ -138,14 +213,35 @@ type ModelRegistry struct {
 	// clientModelInfos maps client ID to a map of model ID -> ModelInfo
 	// This preserves the original model info provided by each client
 	clientModelInfos map[string]map[string]*ModelInfo
+	// clientModelCandidates holds pre-exclusion native model definitions per client
+	// for management discovery (never used for routing or dispatch).
+	clientModelCandidates map[string]clientModelCandidateEntry
 	// clientProviders maps client ID to its provider identifier
 	clientProviders map[string]string
+	// clientEpochs tracks monotonic registration epochs for each client ID
+	clientEpochs map[string]uint64
+	// clientGenerations tracks the latest generation applied for each client ID
+	clientGenerations map[string]uint64
 	// mutex ensures thread-safe access to the registry
 	mutex *sync.RWMutex
 	// availableModelsCache stores per-handler snapshots for GetAvailableModels.
 	availableModelsCache map[string]availableModelsCacheEntry
+	// webSearchClientCounts maps model ID to the number of clients advertising
+	// web search for it. It makes hasClientSupportingWebSearchLocked O(1)
+	// instead of scanning every client, which is quadratic when the whole
+	// registry is re-registered (thousands of clients x models).
+	webSearchClientCounts map[string]int
+	// webSearchProviderCounts maps model ID to provider -> client count for
+	// clients advertising web search, mirroring webSearchClientCounts.
+	webSearchProviderCounts map[string]map[string]int
+	// generation tracks changes to model registrations and availability.
+	generation uint64
+	// registrationEpoch tracks monotonic client registration and deregistration structural changes.
+	registrationEpoch atomic.Uint64
 	// hook is an optional callback sink for model registration changes
 	hook ModelRegistryHook
+	// nowFunc overrides time.Now when set (used by deterministic tests).
+	nowFunc func() time.Time
 }
 
 // Global model registry instance
@@ -156,16 +252,27 @@ var registryOnce sync.Once
 func GetGlobalRegistry() *ModelRegistry {
 	registryOnce.Do(func() {
 		globalRegistry = &ModelRegistry{
-			models:               make(map[string]*ModelRegistration),
-			clientModels:         make(map[string][]string),
-			clientModelInfos:     make(map[string]map[string]*ModelInfo),
-			clientProviders:      make(map[string]string),
-			availableModelsCache: make(map[string]availableModelsCacheEntry),
-			mutex:                &sync.RWMutex{},
+			models:                make(map[string]*ModelRegistration),
+			clientModels:          make(map[string][]string),
+			clientModelInfos:      make(map[string]map[string]*ModelInfo),
+			clientModelCandidates: make(map[string]clientModelCandidateEntry),
+			clientProviders:       make(map[string]string),
+			clientEpochs:          make(map[string]uint64),
+			clientGenerations:     make(map[string]uint64),
+			availableModelsCache:  make(map[string]availableModelsCacheEntry),
+			webSearchClientCounts: map[string]int{},
+			mutex:                 &sync.RWMutex{},
 		}
 	})
 	return globalRegistry
 }
+func (r *ModelRegistry) now() time.Time {
+	if r != nil && r.nowFunc != nil {
+		return r.nowFunc()
+	}
+	return time.Now()
+}
+
 func (r *ModelRegistry) ensureAvailableModelsCacheLocked() {
 	if r.availableModelsCache == nil {
 		r.availableModelsCache = make(map[string]availableModelsCacheEntry)
@@ -173,13 +280,33 @@ func (r *ModelRegistry) ensureAvailableModelsCacheLocked() {
 }
 
 func (r *ModelRegistry) invalidateAvailableModelsCacheLocked() {
+	r.generation++
 	if len(r.availableModelsCache) == 0 {
 		return
 	}
 	clear(r.availableModelsCache)
 }
 
-// LookupModelInfo searches dynamic registry (provider-specific > global) then static definitions.
+// GetGeneration returns the current generation counter of model registrations.
+func (r *ModelRegistry) GetGeneration() uint64 {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	return r.generation
+}
+
+// RegistrationEpoch returns a monotonically increasing epoch that increments whenever
+// client model registrations or deregistrations occur.
+func (r *ModelRegistry) RegistrationEpoch() uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.registrationEpoch.Load()
+}
+
+// LookupModelInfo looks up ModelInfo by checking dynamic registrations first
+// (strictly scoped to provider when non-empty, or global when empty) and then
+// falling back to channel-specific and shared static definitions. A channel or
+// qualified model ID selects an independent provider catalog.
 func LookupModelInfo(modelID string, provider ...string) *ModelInfo {
 	modelID = strings.TrimSpace(modelID)
 	if modelID == "" {
@@ -194,7 +321,98 @@ func LookupModelInfo(modelID string, provider ...string) *ModelInfo {
 	if info := GetGlobalRegistry().GetModelInfo(modelID, p); info != nil {
 		return cloneModelInfo(info)
 	}
-	return cloneModelInfo(LookupStaticModelInfo(modelID))
+	if p != "" {
+		if info := LookupStaticModelInfoByChannel(modelID, p); info != nil {
+			return cloneModelInfo(info)
+		}
+	}
+	return lookupStaticModelInfo(modelID, nil)
+}
+
+// NativeCapabilityRoute describes one registered route to a public model.
+type NativeCapabilityRoute struct {
+	Provider           string
+	NativeCapabilities *NativeCapabilities
+}
+
+// ResolveResponsesWebSearchCapability conservatively resolves native web search
+// across every route that can serve a public model. A known unsupported route or
+// explicit model-level false wins; missing/unknown data produces unknown.
+func ResolveResponsesWebSearchCapability(routes []NativeCapabilityRoute) *bool {
+	if len(routes) == 0 {
+		return nil
+	}
+
+	hasUnknown := false
+	for _, route := range routes {
+		if route.NativeCapabilities != nil && route.NativeCapabilities.WebSearch != nil && !*route.NativeCapabilities.WebSearch {
+			return boolPointer(false)
+		}
+		pathSupport := responsesWebSearchProviderPathSupport(route.Provider)
+		if pathSupport == nil {
+			hasUnknown = true
+			continue
+		}
+		if !*pathSupport {
+			return boolPointer(false)
+		}
+		if route.NativeCapabilities == nil || route.NativeCapabilities.WebSearch == nil {
+			hasUnknown = true
+		}
+	}
+	if hasUnknown {
+		return nil
+	}
+	return boolPointer(true)
+}
+
+func responsesWebSearchProviderPathSupport(provider string) *bool {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	switch provider {
+	case "codex", "xai", "claude", "antigravity":
+		return boolPointer(true)
+	case "openai", "openai-compatibility", "gemini", "aistudio", "vertex", "kimi", "kimi-ai", "kimi.ai", "kimi.com", "interactions", "gemini-interactions", "google-ultra":
+		return boolPointer(false)
+	default:
+		if strings.HasPrefix(provider, "openai-compatible-") {
+			return boolPointer(false)
+		}
+		return nil
+	}
+}
+
+func boolPointer(value bool) *bool {
+	return &value
+}
+
+// GetResponsesWebSearchCapability resolves capability metadata across every
+// registered client route for the exact public model ID.
+func (r *ModelRegistry) GetResponsesWebSearchCapability(modelID string) *bool {
+	modelID = strings.TrimSpace(modelID)
+	if r == nil || modelID == "" {
+		return nil
+	}
+
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+
+	routes := make([]NativeCapabilityRoute, 0)
+	for clientID, modelIDs := range r.clientModels {
+		for _, registeredID := range modelIDs {
+			if strings.TrimSpace(registeredID) != modelID {
+				continue
+			}
+			var nativeCapabilities *NativeCapabilities
+			if info := r.clientModelInfos[clientID][registeredID]; info != nil {
+				nativeCapabilities = info.NativeCapabilities
+			}
+			routes = append(routes, NativeCapabilityRoute{
+				Provider:           r.clientProviders[clientID],
+				NativeCapabilities: nativeCapabilities,
+			})
+		}
+	}
+	return ResolveResponsesWebSearchCapability(routes)
 }
 
 // ModelOverrideHeaders returns models.json config.override_header for the model, if any.
@@ -274,19 +492,188 @@ func (r *ModelRegistry) triggerModelsUnregistered(provider, clientID string) {
 func (r *ModelRegistry) RegisterClient(clientID, clientProvider string, models []*ModelInfo) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
+	r.registerClientLocked(clientID, clientProvider, models, false)
+	r.setClientModelCandidatesLocked(clientID, clientProvider, nil)
+}
+
+// RegisterClientIfEpochCurrent registers a client's models only if its
+// registration epoch still equals expectedEpoch and publish is non-nil. The
+// fence evaluation and the registration runs atomically under the registry
+// mutex. publish must be fast and must not call back into the registry or
+// block. The returned value reports whether the registration was applied.
+func (r *ModelRegistry) RegisterClientIfEpochCurrent(clientID, clientProvider string, expectedEpoch uint64, models []*ModelInfo, publish func() bool) bool {
+	return r.RegisterClientIfEpochCurrentWithCandidates(clientID, clientProvider, expectedEpoch, models, nil, publish)
+}
+
+// RegisterClientIfEpochCurrentWithCandidates registers a client's routable models and
+// records its pre-exclusion native model candidates for management discovery only if its
+// registration epoch still equals expectedEpoch and publish is non-nil. Passing empty models
+// with non-empty candidates unregisters routable models while retaining candidates.
+func (r *ModelRegistry) RegisterClientIfEpochCurrentWithCandidates(clientID, clientProvider string, expectedEpoch uint64, models, candidates []*ModelInfo, publish func() bool) bool {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if r.clientEpochs[clientID] != expectedEpoch || publish == nil || !publish() {
+		return false
+	}
+	r.registerClientLocked(clientID, clientProvider, models, false)
+	r.setClientModelCandidatesLocked(clientID, clientProvider, candidates)
+	return true
+}
+
+// UnregisterClientIfEpochCurrent removes a client only if its registration
+// epoch still equals expectedEpoch and publish is non-nil. The fence
+// evaluation and the removal runs atomically under the registry mutex.
+// publish must be fast and must not call back into the registry or block.
+// The returned value reports whether the removal was applied.
+func (r *ModelRegistry) UnregisterClientIfEpochCurrent(clientID string, expectedEpoch uint64, publish func() bool) bool {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if r.clientEpochs[clientID] != expectedEpoch || publish == nil || !publish() {
+		return false
+	}
+	r.unregisterClientInternal(clientID)
+	r.invalidateAvailableModelsCacheLocked()
+	return true
+}
+
+// ReplaceClientModels replaces a client's models only if its registration epoch matches.
+// Epoch zero and epochs for empty catalogs are valid. A successful replacement advances
+// the epoch and preserves quota, suspension state and the projection generation
+// watermark for an existing registration with the same provider.
+// Empty models unregister the client; a mismatched epoch leaves the registry unchanged.
+// The successful epoch is returned under the same lock as the replacement.
+func (r *ModelRegistry) ReplaceClientModels(clientID, clientProvider string, expectedEpoch uint64, models []*ModelInfo) (uint64, bool) {
+	return r.ReplaceClientModelsWithCandidates(clientID, clientProvider, expectedEpoch, models, nil)
+}
+
+// ReplaceClientModelsWithCandidates replaces a client's routable models and records
+// its pre-exclusion native model candidates for management discovery when expectedEpoch matches.
+// Candidates remain available even when all routable models are excluded; passing nil clears them.
+func (r *ModelRegistry) ReplaceClientModelsWithCandidates(clientID, clientProvider string, expectedEpoch uint64, models, candidates []*ModelInfo) (uint64, bool) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if r.clientEpochs[clientID] != expectedEpoch {
+		return 0, false
+	}
+	r.registerClientLocked(clientID, clientProvider, models, true)
+	r.setClientModelCandidatesLocked(clientID, clientProvider, candidates)
+	return r.clientEpochs[clientID], true
+}
+
+func (r *ModelRegistry) setClientModelCandidatesLocked(clientID, clientProvider string, candidates []*ModelInfo) {
+	if candidates == nil {
+		delete(r.clientModelCandidates, clientID)
+		return
+	}
+	provider := strings.ToLower(strings.TrimSpace(clientProvider))
+	if provider == "" {
+		delete(r.clientModelCandidates, clientID)
+		return
+	}
+	if r.clientModelCandidates == nil {
+		r.clientModelCandidates = make(map[string]clientModelCandidateEntry)
+	}
+	copied := make([]*ModelInfo, 0, len(candidates))
+	seen := make(map[string]struct{}, len(candidates))
+	for _, model := range candidates {
+		if model == nil {
+			continue
+		}
+		id := strings.TrimSpace(model.ID)
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(id)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		cloned := cloneModelInfo(model)
+		cloned.ID = id
+		copied = append(copied, cloned)
+	}
+	if len(copied) == 0 {
+		delete(r.clientModelCandidates, clientID)
+		return
+	}
+	r.clientModelCandidates[clientID] = clientModelCandidateEntry{
+		provider: provider,
+		models:   copied,
+	}
+}
+
+// GetModelCandidatesByProvider returns deduplicated pre-exclusion native model
+// candidates recorded across active clients for the given provider, sorted by ID.
+func (r *ModelRegistry) GetModelCandidatesByProvider(provider string) []*ModelInfo {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if provider == "" {
+		return nil
+	}
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	if len(r.clientModelCandidates) == 0 {
+		return nil
+	}
+	merged := make(map[string]*ModelInfo)
+	for _, clientID := range slices.Sorted(maps.Keys(r.clientModelCandidates)) {
+		entry := r.clientModelCandidates[clientID]
+		if entry.provider != provider {
+			continue
+		}
+		for _, model := range entry.models {
+			if model == nil {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(model.ID))
+			if key == "" {
+				continue
+			}
+			existing := merged[key]
+			if existing == nil {
+				merged[key] = cloneModelInfo(model)
+				continue
+			}
+			if model.SupportsWebSearch {
+				existing.SupportsWebSearch = true
+			}
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	result := make([]*ModelInfo, 0, len(merged))
+	for _, model := range merged {
+		result = append(result, model)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		li := strings.ToLower(result[i].ID)
+		lj := strings.ToLower(result[j].ID)
+		if li != lj {
+			return li < lj
+		}
+		return result[i].ID < result[j].ID
+	})
+	return result
+}
+
+// registerClientLocked reconciles a client's models while the registry mutex is held.
+func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, models []*ModelInfo, preserveState bool) {
 	r.ensureAvailableModelsCacheLocked()
+
+	if r.clientGenerations == nil {
+		r.clientGenerations = make(map[string]uint64)
+	}
+	if r.clientEpochs == nil {
+		r.clientEpochs = make(map[string]uint64)
+	}
 
 	provider := strings.ToLower(clientProvider)
 	uniqueModelIDs := make([]string, 0, len(models))
-	rawModelIDs := make([]string, 0, len(models))
 	newModels := make(map[string]*ModelInfo, len(models))
-	newCounts := make(map[string]int, len(models))
 	for _, model := range models {
 		if model == nil || model.ID == "" {
 			continue
 		}
-		rawModelIDs = append(rawModelIDs, model.ID)
-		newCounts[model.ID]++
 		if _, exists := newModels[model.ID]; exists {
 			continue
 		}
@@ -296,6 +683,7 @@ func (r *ModelRegistry) RegisterClient(clientID, clientProvider string, models [
 
 	if len(uniqueModelIDs) == 0 {
 		// No models supplied; unregister existing client state if present.
+		// unregisterClientInternal retracts the client's web-search counts.
 		r.unregisterClientInternal(clientID)
 		delete(r.clientModels, clientID)
 		delete(r.clientModelInfos, clientID)
@@ -305,18 +693,28 @@ func (r *ModelRegistry) RegisterClient(clientID, clientProvider string, models [
 		return
 	}
 
-	now := time.Now()
-
 	oldModels, hadExisting := r.clientModels[clientID]
 	oldProvider := r.clientProviders[clientID]
 	providerChanged := oldProvider != provider
+
+	// Retaining scheduling state also retains its projection watermark. An older
+	// request result may read the new epoch after capturing its auth snapshot.
+	r.clientEpochs[clientID]++
+	if !preserveState || !hadExisting || providerChanged {
+		r.clientGenerations[clientID] = uint64(0)
+	}
+	r.registrationEpoch.Add(1)
+
+	now := r.now()
 	if !hadExisting {
-		// Pure addition path.
-		for _, modelID := range rawModelIDs {
+		// Pure addition normally has no prior metadata. Clear orphaned metadata
+		// and refresh its models before publishing the new catalog.
+		r.clearOrphanedClientModelInfosLocked(clientID)
+		for _, modelID := range uniqueModelIDs {
 			model := newModels[modelID]
-			r.addModelRegistration(modelID, provider, model, now)
+			r.addModelRegistration(modelID, provider, model, now, clientID)
 		}
-		r.clientModels[clientID] = append([]string(nil), rawModelIDs...)
+		r.clientModels[clientID] = append([]string(nil), uniqueModelIDs...)
 		// Store client's own model infos
 		clientInfos := make(map[string]*ModelInfo, len(newModels))
 		for id, m := range newModels {
@@ -328,9 +726,10 @@ func (r *ModelRegistry) RegisterClient(clientID, clientProvider string, models [
 		} else {
 			delete(r.clientProviders, clientID)
 		}
+		r.addClientWebSearchCountsLocked(clientID)
 		r.invalidateAvailableModelsCacheLocked()
 		r.triggerModelsRegistered(provider, clientID, models)
-		log.Debugf("Registered client %s from provider %s with %d models", clientID, clientProvider, len(rawModelIDs))
+		log.Debugf("Registered client %s from provider %s with %d models", clientID, clientProvider, len(uniqueModelIDs))
 		misc.LogCredentialSeparator()
 		return
 	}
@@ -349,34 +748,29 @@ func (r *ModelRegistry) RegisterClient(clientID, clientProvider string, models [
 
 	removed := make([]string, 0)
 	for id := range oldCounts {
-		if newCounts[id] == 0 {
+		if _, exists := newModels[id]; !exists {
 			removed = append(removed, id)
 		}
 	}
 
 	// Handle provider change for overlapping models before modifications.
 	if providerChanged && oldProvider != "" {
-		for id, newCount := range newCounts {
-			if newCount == 0 {
+		for _, id := range uniqueModelIDs {
+			if oldCounts[id] == 0 {
 				continue
-			}
-			oldCount := oldCounts[id]
-			if oldCount == 0 {
-				continue
-			}
-			toRemove := newCount
-			if oldCount < toRemove {
-				toRemove = oldCount
 			}
 			if reg, ok := r.models[id]; ok && reg.Providers != nil {
 				if count, okProv := reg.Providers[oldProvider]; okProv {
-					if count <= toRemove {
+					if count <= 1 {
 						delete(reg.Providers, oldProvider)
 						if reg.InfoByProvider != nil {
 							delete(reg.InfoByProvider, oldProvider)
 						}
 					} else {
-						reg.Providers[oldProvider] = count - toRemove
+						reg.Providers[oldProvider] = count - 1
+						if reg.InfoByProvider != nil && reg.InfoByProvider[oldProvider] != nil {
+							reg.InfoByProvider[oldProvider].SupportsWebSearch = r.hasClientSupportingWebSearchLocked(id, oldProvider, clientID)
+						}
 					}
 				}
 			}
@@ -387,32 +781,23 @@ func (r *ModelRegistry) RegisterClient(clientID, clientProvider string, models [
 	for _, id := range removed {
 		oldCount := oldCounts[id]
 		for i := 0; i < oldCount; i++ {
-			r.removeModelRegistration(clientID, id, oldProvider, now)
+			r.removeModelRegistration(clientID, id, oldProvider, now, false)
 		}
 	}
 
 	for id, oldCount := range oldCounts {
-		newCount := newCounts[id]
-		if newCount == 0 || oldCount <= newCount {
+		if _, exists := newModels[id]; !exists || oldCount <= 1 {
 			continue
 		}
-		overage := oldCount - newCount
+		overage := oldCount - 1
 		for i := 0; i < overage; i++ {
-			r.removeModelRegistration(clientID, id, oldProvider, now)
+			r.removeModelRegistration(clientID, id, oldProvider, now, preserveState && !providerChanged)
 		}
 	}
 
 	// Apply additions.
-	for id, newCount := range newCounts {
-		oldCount := oldCounts[id]
-		if newCount <= oldCount {
-			continue
-		}
-		model := newModels[id]
-		diff := newCount - oldCount
-		for i := 0; i < diff; i++ {
-			r.addModelRegistration(id, provider, model, now)
-		}
+	for _, id := range added {
+		r.addModelRegistration(id, provider, newModels[id], now, clientID)
 	}
 
 	// Update metadata for models that remain associated with the client.
@@ -423,46 +808,50 @@ func (r *ModelRegistry) RegisterClient(clientID, clientProvider string, models [
 	for _, id := range uniqueModelIDs {
 		model := newModels[id]
 		if reg, ok := r.models[id]; ok {
+			hasWebSearch := model.SupportsWebSearch || r.hasClientSupportingWebSearchLocked(id, "", clientID)
 			reg.Info = cloneModelInfo(model)
+			reg.Info.SupportsWebSearch = hasWebSearch
 			if provider != "" {
 				if reg.InfoByProvider == nil {
 					reg.InfoByProvider = make(map[string]*ModelInfo)
 				}
+				hasProvWebSearch := model.SupportsWebSearch || r.hasClientSupportingWebSearchLocked(id, provider, clientID)
 				reg.InfoByProvider[provider] = cloneModelInfo(model)
+				reg.InfoByProvider[provider].SupportsWebSearch = hasProvWebSearch
+			}
+			if providerChanged && oldProvider != "" && reg.InfoByProvider != nil && reg.InfoByProvider[oldProvider] != nil {
+				reg.InfoByProvider[oldProvider].SupportsWebSearch = r.hasClientSupportingWebSearchLocked(id, oldProvider, clientID)
 			}
 			reg.LastUpdated = now
-			// Re-registering an existing client/model binding starts a fresh registry
-			// snapshot for that binding. Cooldown and suspension are transient
-			// scheduling state and must not survive this reconciliation step.
-			if reg.QuotaExceededClients != nil {
+			// Only conditional replacements preserve scheduling state for retained
+			// bindings with the same provider. Ordinary registration starts fresh.
+			if !preserveState || providerChanged || oldCounts[id] == 0 {
 				delete(reg.QuotaExceededClients, clientID)
-			}
-			if reg.SuspendedClients != nil {
 				delete(reg.SuspendedClients, clientID)
+				if reg.SuspendedClientDeadlines != nil {
+					delete(reg.SuspendedClientDeadlines, clientID)
+				}
 			}
 			if providerChanged && provider != "" {
 				if _, newlyAdded := addedSet[id]; newlyAdded {
 					continue
 				}
-				overlapCount := newCounts[id]
-				if oldCount := oldCounts[id]; oldCount < overlapCount {
-					overlapCount = oldCount
-				}
-				if overlapCount <= 0 {
+				if oldCounts[id] <= 0 {
 					continue
 				}
 				if reg.Providers == nil {
 					reg.Providers = make(map[string]int)
 				}
-				reg.Providers[provider] += overlapCount
+				reg.Providers[provider]++
 			}
 		}
 	}
 
 	// Update client bookkeeping.
-	if len(rawModelIDs) > 0 {
-		r.clientModels[clientID] = append([]string(nil), rawModelIDs...)
-	}
+	// Retract this client's previous web-search contributions before rewriting
+	// clientModelInfos/clientProviders, then re-add them from the new state.
+	r.dropClientWebSearchCountsLocked(clientID)
+	r.clientModels[clientID] = append([]string(nil), uniqueModelIDs...)
 	// Update client's own model infos
 	clientInfos := make(map[string]*ModelInfo, len(newModels))
 	for id, m := range newModels {
@@ -474,6 +863,7 @@ func (r *ModelRegistry) RegisterClient(clientID, clientProvider string, models [
 	} else {
 		delete(r.clientProviders, clientID)
 	}
+	r.addClientWebSearchCountsLocked(clientID)
 
 	r.invalidateAvailableModelsCacheLocked()
 	r.triggerModelsRegistered(provider, clientID, models)
@@ -486,16 +876,21 @@ func (r *ModelRegistry) RegisterClient(clientID, clientProvider string, models [
 	misc.LogCredentialSeparator()
 }
 
-func (r *ModelRegistry) addModelRegistration(modelID, provider string, model *ModelInfo, now time.Time) {
+func (r *ModelRegistry) addModelRegistration(modelID, provider string, model *ModelInfo, now time.Time, excludeClientID string) {
 	if model == nil || modelID == "" {
 		return
 	}
 	if existing, exists := r.models[modelID]; exists {
 		existing.Count++
 		existing.LastUpdated = now
+		hasWebSearch := model.SupportsWebSearch || r.hasClientSupportingWebSearchLocked(modelID, "", excludeClientID)
 		existing.Info = cloneModelInfo(model)
+		existing.Info.SupportsWebSearch = hasWebSearch
 		if existing.SuspendedClients == nil {
 			existing.SuspendedClients = make(map[string]string)
+		}
+		if existing.SuspendedClientDeadlines == nil {
+			existing.SuspendedClientDeadlines = make(map[string]time.Time)
 		}
 		if existing.InfoByProvider == nil {
 			existing.InfoByProvider = make(map[string]*ModelInfo)
@@ -505,19 +900,22 @@ func (r *ModelRegistry) addModelRegistration(modelID, provider string, model *Mo
 				existing.Providers = make(map[string]int)
 			}
 			existing.Providers[provider]++
+			hasProvWebSearch := model.SupportsWebSearch || r.hasClientSupportingWebSearchLocked(modelID, provider, excludeClientID)
 			existing.InfoByProvider[provider] = cloneModelInfo(model)
+			existing.InfoByProvider[provider].SupportsWebSearch = hasProvWebSearch
 		}
 		log.Debugf("Incremented count for model %s, now %d clients", modelID, existing.Count)
 		return
 	}
 
 	registration := &ModelRegistration{
-		Info:                 cloneModelInfo(model),
-		InfoByProvider:       make(map[string]*ModelInfo),
-		Count:                1,
-		LastUpdated:          now,
-		QuotaExceededClients: make(map[string]*time.Time),
-		SuspendedClients:     make(map[string]string),
+		Info:                     cloneModelInfo(model),
+		InfoByProvider:           make(map[string]*ModelInfo),
+		Count:                    1,
+		LastUpdated:              now,
+		QuotaExceededClients:     make(map[string]*time.Time),
+		SuspendedClients:         make(map[string]string),
+		SuspendedClientDeadlines: make(map[string]time.Time),
 	}
 	if provider != "" {
 		registration.Providers = map[string]int{provider: 1}
@@ -527,18 +925,20 @@ func (r *ModelRegistry) addModelRegistration(modelID, provider string, model *Mo
 	log.Debugf("Registered new model %s from provider %s", modelID, provider)
 }
 
-func (r *ModelRegistry) removeModelRegistration(clientID, modelID, provider string, now time.Time) {
+// removeModelRegistration may preserve state when only a duplicate binding is removed.
+func (r *ModelRegistry) removeModelRegistration(clientID, modelID, provider string, now time.Time, preserveState bool) {
 	registration, exists := r.models[modelID]
 	if !exists {
 		return
 	}
 	registration.Count--
 	registration.LastUpdated = now
-	if registration.QuotaExceededClients != nil {
+	if !preserveState {
 		delete(registration.QuotaExceededClients, clientID)
-	}
-	if registration.SuspendedClients != nil {
 		delete(registration.SuspendedClients, clientID)
+		if registration.SuspendedClientDeadlines != nil {
+			delete(registration.SuspendedClientDeadlines, clientID)
+		}
 	}
 	if registration.Count < 0 {
 		registration.Count = 0
@@ -559,6 +959,13 @@ func (r *ModelRegistry) removeModelRegistration(clientID, modelID, provider stri
 	if registration.Count <= 0 {
 		delete(r.models, modelID)
 		log.Debugf("Removed model %s as no clients remain", modelID)
+	} else {
+		if registration.Info != nil {
+			registration.Info.SupportsWebSearch = r.hasClientSupportingWebSearchLocked(modelID, "", clientID)
+		}
+		if provider != "" && registration.InfoByProvider != nil && registration.InfoByProvider[provider] != nil {
+			registration.InfoByProvider[provider].SupportsWebSearch = r.hasClientSupportingWebSearchLocked(modelID, provider, clientID)
+		}
 	}
 }
 
@@ -567,6 +974,14 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 		return nil
 	}
 	copyModel := *model
+	if model.NativeCapabilities != nil {
+		copyCapabilities := *model.NativeCapabilities
+		if model.NativeCapabilities.WebSearch != nil {
+			webSearch := *model.NativeCapabilities.WebSearch
+			copyCapabilities.WebSearch = &webSearch
+		}
+		copyModel.NativeCapabilities = &copyCapabilities
+	}
 	if len(model.SupportedGenerationMethods) > 0 {
 		copyModel.SupportedGenerationMethods = append([]string(nil), model.SupportedGenerationMethods...)
 	}
@@ -581,14 +996,13 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 	}
 	if model.Thinking != nil {
 		copyThinking := *model.Thinking
-		if len(model.Thinking.Levels) > 0 {
-			copyThinking.Levels = append([]string(nil), model.Thinking.Levels...)
-		}
+		copyThinking.Levels = slices.Clone(model.Thinking.Levels)
+		copyThinking.Modes = slices.Clone(model.Thinking.Modes)
 		copyModel.Thinking = &copyThinking
 	}
 	if model.Config != nil {
 		copyConfig := *model.Config
-		if len(model.Config.OverrideHeader) > 0 {
+		if model.Config.OverrideHeader != nil {
 			copyConfig.OverrideHeader = make(map[string]string, len(model.Config.OverrideHeader))
 			for key, value := range model.Config.OverrideHeader {
 				copyConfig.OverrideHeader[key] = value
@@ -630,16 +1044,28 @@ func (r *ModelRegistry) UnregisterClient(clientID string) {
 
 // unregisterClientInternal performs the actual client unregistration (internal, no locking)
 func (r *ModelRegistry) unregisterClientInternal(clientID string) {
+	if r.clientGenerations == nil {
+		r.clientGenerations = make(map[string]uint64)
+	}
+	if r.clientEpochs == nil {
+		r.clientEpochs = make(map[string]uint64)
+	}
+	r.clientEpochs[clientID]++
+	r.clientGenerations[clientID]++
+	r.registrationEpoch.Add(1)
+	delete(r.clientModelCandidates, clientID)
+
 	models, exists := r.clientModels[clientID]
 	provider, hasProvider := r.clientProviders[clientID]
 	if !exists {
+		r.clearOrphanedClientModelInfosLocked(clientID)
 		if hasProvider {
 			delete(r.clientProviders, clientID)
 		}
 		return
 	}
 
-	now := time.Now()
+	now := r.now()
 	for _, modelID := range models {
 		if registration, isExists := r.models[modelID]; isExists {
 			registration.Count--
@@ -649,6 +1075,9 @@ func (r *ModelRegistry) unregisterClientInternal(clientID string) {
 			delete(registration.QuotaExceededClients, clientID)
 			if registration.SuspendedClients != nil {
 				delete(registration.SuspendedClients, clientID)
+			}
+			if registration.SuspendedClientDeadlines != nil {
+				delete(registration.SuspendedClientDeadlines, clientID)
 			}
 
 			if hasProvider && registration.Providers != nil {
@@ -670,9 +1099,21 @@ func (r *ModelRegistry) unregisterClientInternal(clientID string) {
 			if registration.Count <= 0 {
 				delete(r.models, modelID)
 				log.Debugf("Removed model %s as no clients remain", modelID)
+			} else {
+				if registration.Info != nil {
+					registration.Info.SupportsWebSearch = r.hasClientSupportingWebSearchLocked(modelID, "", clientID)
+				}
+				if hasProvider && registration.InfoByProvider != nil && registration.InfoByProvider[provider] != nil {
+					registration.InfoByProvider[provider].SupportsWebSearch = r.hasClientSupportingWebSearchLocked(modelID, provider, clientID)
+				}
 			}
 		}
 	}
+
+	// Retract this client's web-search contributions while clientModelInfos and
+	// clientProviders still describe it. This must run after the per-model loop
+	// above, which relies on excludeClientID to skip this client.
+	r.dropClientWebSearchCountsLocked(clientID)
 
 	delete(r.clientModels, clientID)
 	delete(r.clientModelInfos, clientID)
@@ -695,7 +1136,7 @@ func (r *ModelRegistry) SetModelQuotaExceeded(clientID, modelID string) {
 	r.ensureAvailableModelsCacheLocked()
 
 	if registration, exists := r.models[modelID]; exists {
-		now := time.Now()
+		now := r.now()
 		registration.QuotaExceededClients[clientID] = &now
 		r.invalidateAvailableModelsCacheLocked()
 		log.Debugf("Marked model %s as quota exceeded for client %s", modelID, clientID)
@@ -715,6 +1156,337 @@ func (r *ModelRegistry) ClearModelQuotaExceeded(clientID, modelID string) {
 		delete(registration.QuotaExceededClients, clientID)
 		r.invalidateAvailableModelsCacheLocked()
 		// log.Debugf("Cleared quota exceeded status for model %s and client %s", modelID, clientID)
+	}
+}
+
+// ClientModelProjection describes the desired availability and quota state for a client's model.
+type ClientModelProjection struct {
+	ModelID       string
+	Suspended     bool
+	SuspendReason string
+	// SuspendUntil optionally bounds the suspension in time. Once it passes,
+	// the client counts as available again without requiring re-projection.
+	SuspendUntil  time.Time
+	QuotaExceeded bool
+}
+
+// ApplyClientModelProjections atomically applies model suspension and quota exceeded state for clientID
+// if the supplied epoch and generation are current. Stale or mismatched epoch (!= current client epoch) or stale generation
+// (< current client generation), or projections for unregistered clients/models are rejected.
+func (r *ModelRegistry) ApplyClientModelProjections(clientID string, epoch uint64, generation uint64, projections []ClientModelProjection) bool {
+	if r == nil {
+		return false
+	}
+	clientID = strings.TrimSpace(clientID)
+	if clientID == "" {
+		return false
+	}
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+
+	if r.clientEpochs == nil {
+		r.clientEpochs = make(map[string]uint64)
+	}
+	if r.clientGenerations == nil {
+		r.clientGenerations = make(map[string]uint64)
+	}
+
+	clientRegisteredModels, exists := r.clientModels[clientID]
+	if !exists || len(clientRegisteredModels) == 0 {
+		return false
+	}
+
+	currentEpoch := r.clientEpochs[clientID]
+	if epoch != currentEpoch {
+		return false
+	}
+
+	currentGen := r.clientGenerations[clientID]
+	if generation < currentGen {
+		return false
+	}
+
+	registeredSet := make(map[string]struct{}, len(clientRegisteredModels))
+	for _, m := range clientRegisteredModels {
+		trimmedModel := strings.TrimSpace(m)
+		if trimmedModel != "" {
+			registeredSet[trimmedModel] = struct{}{}
+		}
+	}
+
+	hasValidModel := false
+	for _, proj := range projections {
+		modelID := strings.TrimSpace(proj.ModelID)
+		if modelID == "" {
+			continue
+		}
+		if _, isOwned := registeredSet[modelID]; isOwned {
+			if registration, existsModel := r.models[modelID]; existsModel && registration != nil {
+				hasValidModel = true
+				break
+			}
+		}
+	}
+	if !hasValidModel {
+		return false
+	}
+
+	r.clientGenerations[clientID] = generation
+	r.ensureAvailableModelsCacheLocked()
+
+	now := r.now()
+	changed := false
+	for _, proj := range projections {
+		modelID := strings.TrimSpace(proj.ModelID)
+		if modelID == "" {
+			continue
+		}
+		if _, isOwned := registeredSet[modelID]; !isOwned {
+			continue
+		}
+		registration, existsModel := r.models[modelID]
+		if !existsModel || registration == nil {
+			continue
+		}
+
+		// Update suspended state
+		if proj.Suspended {
+			if registration.SuspendedClients == nil {
+				registration.SuspendedClients = make(map[string]string)
+			}
+			if registration.SuspendedClientDeadlines == nil {
+				registration.SuspendedClientDeadlines = make(map[string]time.Time)
+			}
+			deadlineChanged := false
+			if currentDeadline, ok := registration.SuspendedClientDeadlines[clientID]; ok {
+				deadlineChanged = !proj.SuspendUntil.Equal(currentDeadline)
+			} else {
+				deadlineChanged = !proj.SuspendUntil.IsZero()
+			}
+			if currentReason, ok := registration.SuspendedClients[clientID]; !ok || currentReason != proj.SuspendReason || deadlineChanged {
+				registration.SuspendedClients[clientID] = proj.SuspendReason
+				if proj.SuspendUntil.IsZero() {
+					delete(registration.SuspendedClientDeadlines, clientID)
+				} else {
+					registration.SuspendedClientDeadlines[clientID] = proj.SuspendUntil
+				}
+				registration.LastUpdated = now
+				changed = true
+			}
+		} else {
+			if registration.SuspendedClients != nil {
+				if _, ok := registration.SuspendedClients[clientID]; ok {
+					delete(registration.SuspendedClients, clientID)
+					if registration.SuspendedClientDeadlines != nil {
+						delete(registration.SuspendedClientDeadlines, clientID)
+					}
+					registration.LastUpdated = now
+					changed = true
+				}
+			}
+		}
+
+		// Update quota exceeded state
+		if proj.QuotaExceeded {
+			if registration.QuotaExceededClients == nil {
+				registration.QuotaExceededClients = make(map[string]*time.Time)
+			}
+			if _, ok := registration.QuotaExceededClients[clientID]; !ok {
+				registration.QuotaExceededClients[clientID] = &now
+				registration.LastUpdated = now
+				changed = true
+			}
+		} else {
+			if registration.QuotaExceededClients != nil {
+				if _, ok := registration.QuotaExceededClients[clientID]; ok {
+					delete(registration.QuotaExceededClients, clientID)
+					registration.LastUpdated = now
+					changed = true
+				}
+			}
+		}
+	}
+
+	if changed {
+		r.invalidateAvailableModelsCacheLocked()
+	}
+	return true
+}
+
+// ApplyClientModelCapabilities applies capability mutations to matching models of clientID
+// if the client is currently registered and its registration epoch matches expectedEpoch.
+// Returns true if applied, false if client is unregistered or epoch changed.
+func (r *ModelRegistry) ApplyClientModelCapabilities(clientID string, expectedEpoch uint64, mutate func(modelID string, info *ModelInfo)) bool {
+	if r == nil || mutate == nil {
+		return false
+	}
+	clientID = strings.TrimSpace(clientID)
+	if clientID == "" {
+		return false
+	}
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+
+	if r.clientEpochs == nil || r.clientEpochs[clientID] != expectedEpoch {
+		return false
+	}
+	clientInfos, exists := r.clientModelInfos[clientID]
+	if !exists || len(clientInfos) == 0 {
+		return false
+	}
+
+	provider := r.clientProviders[clientID]
+	// The callback mutates capabilities in place, which can add or clear this
+	// client's web-search contributions. Retract the current ones first so the
+	// index stays in sync with clientInfos.
+	r.dropClientWebSearchCountsLocked(clientID)
+	for id, info := range clientInfos {
+		if info != nil {
+			mutate(id, info)
+			// Reinstate this client's contribution before querying the index so
+			// the aggregate reflects the post-mutation state, including itself.
+			if info.SupportsWebSearch {
+				r.incrementWebSearchCountLocked(id, provider)
+			}
+			if reg, okReg := r.models[id]; okReg && reg != nil {
+				hasWebSearch := r.hasClientSupportingWebSearchLocked(id, "", "")
+				if reg.Info != nil {
+					reg.Info.SupportsWebSearch = hasWebSearch
+				}
+				if provider != "" && reg.InfoByProvider != nil && reg.InfoByProvider[provider] != nil {
+					reg.InfoByProvider[provider].SupportsWebSearch = r.hasClientSupportingWebSearchLocked(id, provider, "")
+				}
+			}
+		}
+	}
+	r.invalidateAvailableModelsCacheLocked()
+	return true
+}
+
+// hasClientSupportingWebSearchLocked excludes the given ID even when it is empty,
+// matching the original scan without walking the client set.
+func (r *ModelRegistry) hasClientSupportingWebSearchLocked(modelID, provider, excludeClientID string) bool {
+	if provider != "" {
+		count := r.webSearchProviderCounts[modelID][provider]
+		if count <= 0 {
+			return false
+		}
+		if r.clientProviders[excludeClientID] == provider {
+			if info := r.clientModelInfos[excludeClientID][modelID]; info != nil && info.SupportsWebSearch {
+				count--
+			}
+		}
+		return count > 0
+	}
+
+	count := r.webSearchClientCounts[modelID]
+	if count <= 0 {
+		return false
+	}
+	if info := r.clientModelInfos[excludeClientID][modelID]; info != nil && info.SupportsWebSearch {
+		count--
+	}
+	return count > 0
+}
+
+// incrementWebSearchCountLocked records one client's web-search contribution for modelID.
+func (r *ModelRegistry) incrementWebSearchCountLocked(modelID, provider string) {
+	if modelID == "" {
+		return
+	}
+	if r.webSearchClientCounts == nil {
+		r.webSearchClientCounts = make(map[string]int)
+	}
+	r.webSearchClientCounts[modelID]++
+	if provider == "" {
+		return
+	}
+	if r.webSearchProviderCounts == nil {
+		r.webSearchProviderCounts = make(map[string]map[string]int)
+	}
+	counts := r.webSearchProviderCounts[modelID]
+	if counts == nil {
+		counts = make(map[string]int)
+		r.webSearchProviderCounts[modelID] = counts
+	}
+	counts[provider]++
+}
+
+// decrementWebSearchCountLocked removes one client's web-search contribution for modelID.
+func (r *ModelRegistry) decrementWebSearchCountLocked(modelID, provider string) {
+	if modelID == "" {
+		return
+	}
+	if count := r.webSearchClientCounts[modelID]; count > 1 {
+		r.webSearchClientCounts[modelID] = count - 1
+	} else {
+		delete(r.webSearchClientCounts, modelID)
+	}
+	if provider == "" {
+		return
+	}
+	counts := r.webSearchProviderCounts[modelID]
+	if counts == nil {
+		return
+	}
+	if count := counts[provider]; count > 1 {
+		counts[provider] = count - 1
+	} else {
+		delete(counts, provider)
+	}
+	if len(counts) == 0 {
+		delete(r.webSearchProviderCounts, modelID)
+	}
+}
+
+// clearOrphanedClientModelInfosLocked refreshes capabilities before retracting
+// and discarding metadata for a client without clientModels. The caller must
+// retain clientProviders until this returns; model multiplicities are unknown.
+func (r *ModelRegistry) clearOrphanedClientModelInfosLocked(clientID string) {
+	provider, hasProvider := r.clientProviders[clientID]
+	for modelID := range r.clientModelInfos[clientID] {
+		if registration := r.models[modelID]; registration != nil {
+			if registration.Info != nil {
+				registration.Info.SupportsWebSearch = r.hasClientSupportingWebSearchLocked(modelID, "", clientID)
+			}
+			if hasProvider && registration.InfoByProvider[provider] != nil {
+				registration.InfoByProvider[provider].SupportsWebSearch = r.hasClientSupportingWebSearchLocked(modelID, provider, clientID)
+			}
+		}
+	}
+	r.dropClientWebSearchCountsLocked(clientID)
+	delete(r.clientModelInfos, clientID)
+}
+
+// dropClientWebSearchCountsLocked removes every web-search contribution currently
+// recorded for clientID. It must run before clientModelInfos/clientProviders are
+// rewritten for that client.
+func (r *ModelRegistry) dropClientWebSearchCountsLocked(clientID string) {
+	infos := r.clientModelInfos[clientID]
+	if len(infos) == 0 {
+		return
+	}
+	provider := r.clientProviders[clientID]
+	for modelID, info := range infos {
+		if info != nil && info.SupportsWebSearch {
+			r.decrementWebSearchCountLocked(modelID, provider)
+		}
+	}
+}
+
+// addClientWebSearchCountsLocked records every web-search contribution currently
+// present for clientID. It must run after clientModelInfos/clientProviders are
+// rewritten for that client.
+func (r *ModelRegistry) addClientWebSearchCountsLocked(clientID string) {
+	infos := r.clientModelInfos[clientID]
+	if len(infos) == 0 {
+		return
+	}
+	provider := r.clientProviders[clientID]
+	for modelID, info := range infos {
+		if info != nil && info.SupportsWebSearch {
+			r.incrementWebSearchCountLocked(modelID, provider)
+		}
 	}
 }
 
@@ -738,11 +1510,20 @@ func (r *ModelRegistry) SuspendClientModel(clientID, modelID, reason string) {
 	if registration.SuspendedClients == nil {
 		registration.SuspendedClients = make(map[string]string)
 	}
-	if _, already := registration.SuspendedClients[clientID]; already {
+	now := r.now()
+	_, _, active := clientSuspensionActive(registration, clientID, now)
+	hadDeadline := false
+	if registration.SuspendedClientDeadlines != nil {
+		_, hadDeadline = registration.SuspendedClientDeadlines[clientID]
+	}
+	if active && !hadDeadline {
 		return
 	}
 	registration.SuspendedClients[clientID] = reason
-	registration.LastUpdated = time.Now()
+	if registration.SuspendedClientDeadlines != nil {
+		delete(registration.SuspendedClientDeadlines, clientID)
+	}
+	registration.LastUpdated = now
 	r.invalidateAvailableModelsCacheLocked()
 	if reason != "" {
 		log.Debugf("Suspended client %s for model %s: %s", clientID, modelID, reason)
@@ -771,7 +1552,10 @@ func (r *ModelRegistry) ResumeClientModel(clientID, modelID string) {
 		return
 	}
 	delete(registration.SuspendedClients, clientID)
-	registration.LastUpdated = time.Now()
+	if registration.SuspendedClientDeadlines != nil {
+		delete(registration.SuspendedClientDeadlines, clientID)
+	}
+	registration.LastUpdated = r.now()
 	r.invalidateAvailableModelsCacheLocked()
 	log.Debugf("Resumed client %s for model %s", clientID, modelID)
 }
@@ -801,6 +1585,97 @@ func (r *ModelRegistry) ClientSupportsModel(clientID, modelID string) bool {
 	return false
 }
 
+// ClientModelRoute returns the metadata key and alias for the first matching client route.
+func (r *ModelRegistry) ClientModelRoute(clientID string, modelIDs ...string) (metadataModelID, oauthAlias string) {
+	route := r.LookupClientModelRoute(clientID, modelIDs...)
+	return route.MetadataModelID, route.OAuthAlias
+}
+
+// ClientModelRouteInfo describes the source, alias and protocol capabilities of a registered route.
+type ClientModelRouteInfo struct {
+	ID                string
+	SourceModelID     string
+	MetadataModelID   string
+	OAuthAlias        string
+	OAuthAliasSource  string
+	SupportsDecisions bool
+}
+
+// LookupClientModelRoute returns the first matching route registered by this client.
+// Candidates are tried in order, preferring exact spelling within each candidate.
+func (r *ModelRegistry) LookupClientModelRoute(clientID string, modelIDs ...string) ClientModelRouteInfo {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+
+	models := r.clientModelInfos[clientID]
+	for _, modelID := range modelIDs {
+		if modelID == "" {
+			continue
+		}
+		info := models[modelID]
+		if info == nil {
+			for _, id := range r.clientModels[clientID] {
+				if strings.EqualFold(id, modelID) {
+					info = models[id]
+					if info != nil {
+						break
+					}
+				}
+			}
+		}
+		if info != nil {
+			return ClientModelRouteInfo{
+				ID:                info.ID,
+				SourceModelID:     info.SourceModelID,
+				MetadataModelID:   info.MetadataModelID,
+				OAuthAlias:        info.OAuthAlias,
+				OAuthAliasSource:  info.OAuthAliasSource,
+				SupportsDecisions: info.SupportsDecisions,
+			}
+		}
+	}
+	return ClientModelRouteInfo{}
+}
+
+// IsModelSuspendedForClient reports whether a model is currently suspended for a specific client.
+func (r *ModelRegistry) IsModelSuspendedForClient(clientID, modelID string) bool {
+	clientID = strings.TrimSpace(clientID)
+	modelID = strings.TrimSpace(modelID)
+	if clientID == "" || modelID == "" {
+		return false
+	}
+
+	now := r.now()
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+
+	registration, exists := r.models[modelID]
+	if !exists || registration == nil {
+		return false
+	}
+	_, _, active := clientSuspensionActive(registration, clientID, now)
+	return active
+}
+
+// IsModelQuotaExceededForClient reports whether a model is currently marked quota exceeded for a specific client.
+func (r *ModelRegistry) IsModelQuotaExceededForClient(clientID, modelID string) bool {
+	clientID = strings.TrimSpace(clientID)
+	modelID = strings.TrimSpace(modelID)
+	if clientID == "" || modelID == "" {
+		return false
+	}
+
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+
+	registration, exists := r.models[modelID]
+	if !exists || registration == nil || registration.QuotaExceededClients == nil {
+		return false
+	}
+	_, exceeded := registration.QuotaExceededClients[clientID]
+	return exceeded
+}
+
 // GetAvailableModels returns all models that have at least one available client
 // Parameters:
 //   - handlerType: The handler type to filter models for (e.g., "openai", "claude", "gemini")
@@ -808,7 +1683,7 @@ func (r *ModelRegistry) ClientSupportsModel(clientID, modelID string) bool {
 // Returns:
 //   - []map[string]any: List of available models in the requested format
 func (r *ModelRegistry) GetAvailableModels(handlerType string) []map[string]any {
-	now := time.Now()
+	now := r.now()
 
 	r.mutex.RLock()
 	if cache, ok := r.availableModelsCache[handlerType]; ok && (cache.expiresAt.IsZero() || now.Before(cache.expiresAt)) {
@@ -835,49 +1710,135 @@ func (r *ModelRegistry) GetAvailableModels(handlerType string) []map[string]any 
 	return models
 }
 
+// isQuotaSuspension reports whether a suspension is a quota cooldown. A model in a
+// quota cooldown stays listed: the limit is temporary, and a request meanwhile gets a
+// 429 with its retry time instead of an unknown model. A credential-wide quota
+// ("credential_quota") suspends every model of that credential, so it is a quota
+// cooldown too; counting it as another failure hides all of them when no other
+// credential serves them.
+func isQuotaSuspension(reason string) bool {
+	return strings.EqualFold(reason, "quota") || strings.EqualFold(reason, "credential_quota")
+}
+
+func clientSuspensionActive(registration *ModelRegistration, clientID string, now time.Time) (string, time.Time, bool) {
+	if registration == nil || len(registration.SuspendedClients) == 0 {
+		return "", time.Time{}, false
+	}
+	reason, ok := registration.SuspendedClients[clientID]
+	if !ok {
+		return "", time.Time{}, false
+	}
+	if deadline, hasDeadline := registration.SuspendedClientDeadlines[clientID]; hasDeadline && !deadline.IsZero() {
+		if !now.Before(deadline) {
+			return "", time.Time{}, false
+		}
+		return reason, deadline, true
+	}
+	return reason, time.Time{}, true
+}
+
+func clientQuotaRecoveryAt(registration *ModelRegistration, clientID string, quotaTime *time.Time) (time.Time, bool) {
+	if registration == nil || quotaTime == nil {
+		return time.Time{}, false
+	}
+	recoveryAt := quotaTime.Add(modelQuotaExceededWindow)
+	if deadline, hasDeadline := registration.SuspendedClientDeadlines[clientID]; hasDeadline && !deadline.IsZero() && deadline.Before(recoveryAt) {
+		recoveryAt = deadline
+	}
+	return recoveryAt, true
+}
+
+func modelRegistrationAvailability(registration *ModelRegistration, now time.Time) (bool, time.Time) {
+	if registration == nil {
+		return false, time.Time{}
+	}
+
+	availableClients := registration.Count
+	expiredClients := 0
+	var expiresAt time.Time
+	for clientID, quotaTime := range registration.QuotaExceededClients {
+		recoveryAt, ok := clientQuotaRecoveryAt(registration, clientID, quotaTime)
+		if !ok {
+			continue
+		}
+		if now.Before(recoveryAt) {
+			expiredClients++
+			if expiresAt.IsZero() || recoveryAt.Before(expiresAt) {
+				expiresAt = recoveryAt
+			}
+		}
+	}
+
+	cooldownSuspended := 0
+	otherSuspended := 0
+	quotaAndSuspended := 0
+	if registration.SuspendedClients != nil {
+		for clientID := range registration.SuspendedClients {
+			reason, deadline, active := clientSuspensionActive(registration, clientID, now)
+			if !active {
+				continue
+			}
+			if !deadline.IsZero() && (expiresAt.IsZero() || deadline.Before(expiresAt)) {
+				expiresAt = deadline
+			}
+			if recoveryAt, ok := clientQuotaRecoveryAt(registration, clientID, registration.QuotaExceededClients[clientID]); ok && now.Before(recoveryAt) {
+				quotaAndSuspended++
+			}
+			if isQuotaSuspension(reason) {
+				cooldownSuspended++
+				continue
+			}
+			otherSuspended++
+		}
+	}
+
+	// A quota cooldown can mark the same client both quota-exceeded and
+	// suspended. Count that unavailable client only once.
+	effectiveClients := availableClients - expiredClients - cooldownSuspended - otherSuspended + quotaAndSuspended
+	if effectiveClients < 0 {
+		effectiveClients = 0
+	}
+
+	available := effectiveClients > 0 || (availableClients > 0 && (expiredClients > 0 || cooldownSuspended > 0) && otherSuspended == 0)
+	return available, expiresAt
+}
+
+// GetAvailableModelInfos returns cloned metadata for all currently available models.
+func (r *ModelRegistry) GetAvailableModelInfos() []*ModelInfo {
+	now := r.now()
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+
+	result := make([]*ModelInfo, 0, len(r.models))
+	for _, registration := range r.models {
+		available, _ := modelRegistrationAvailability(registration, now)
+		if !available || registration == nil || registration.Info == nil {
+			continue
+		}
+		result = append(result, cloneModelInfo(registration.Info))
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return strings.TrimSpace(result[i].ID) < strings.TrimSpace(result[j].ID)
+	})
+	return result
+}
+
 func (r *ModelRegistry) buildAvailableModelsLocked(handlerType string, now time.Time) ([]map[string]any, time.Time) {
 	models := make([]map[string]any, 0, len(r.models))
 	var expiresAt time.Time
 
 	for _, registration := range r.models {
-		availableClients := registration.Count
-
-		expiredClients := 0
-		for _, quotaTime := range registration.QuotaExceededClients {
-			if quotaTime == nil {
-				continue
-			}
-			recoveryAt := quotaTime.Add(modelQuotaExceededWindow)
-			if now.Before(recoveryAt) {
-				expiredClients++
-				if expiresAt.IsZero() || recoveryAt.Before(expiresAt) {
-					expiresAt = recoveryAt
-				}
-			}
+		available, registrationExpiresAt := modelRegistrationAvailability(registration, now)
+		if !registrationExpiresAt.IsZero() && (expiresAt.IsZero() || registrationExpiresAt.Before(expiresAt)) {
+			expiresAt = registrationExpiresAt
+		}
+		if !available || registration == nil {
+			continue
 		}
 
-		cooldownSuspended := 0
-		otherSuspended := 0
-		if registration.SuspendedClients != nil {
-			for _, reason := range registration.SuspendedClients {
-				if strings.EqualFold(reason, "quota") {
-					cooldownSuspended++
-					continue
-				}
-				otherSuspended++
-			}
-		}
-
-		effectiveClients := availableClients - expiredClients - otherSuspended
-		if effectiveClients < 0 {
-			effectiveClients = 0
-		}
-
-		if effectiveClients > 0 || (availableClients > 0 && (expiredClients > 0 || cooldownSuspended > 0) && otherSuspended == 0) {
-			model := r.convertModelToMap(registration.Info, handlerType)
-			if model != nil {
-				models = append(models, model)
-			}
+		model := r.convertModelToMap(registration.Info, handlerType)
+		if model != nil {
+			models = append(models, model)
 		}
 	}
 
@@ -937,8 +1898,9 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 	defer r.mutex.RUnlock()
 
 	type providerModel struct {
-		count int
-		info  *ModelInfo
+		count             int
+		info              *ModelInfo
+		supportsWebSearch bool
 	}
 
 	providerModels := make(map[string]*providerModel)
@@ -963,15 +1925,13 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 				providerModels[modelID] = entry
 			}
 			entry.count++
-			if entry.info == nil {
-				if clientInfos != nil {
-					if info := clientInfos[modelID]; info != nil {
+			if clientInfos != nil {
+				if info := clientInfos[modelID]; info != nil {
+					if entry.info == nil {
 						entry.info = info
 					}
-				}
-				if entry.info == nil {
-					if reg, ok := r.models[modelID]; ok && reg != nil && reg.Info != nil {
-						entry.info = reg.Info
+					if info.SupportsWebSearch {
+						entry.supportsWebSearch = true
 					}
 				}
 			}
@@ -982,7 +1942,7 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 		return nil
 	}
 
-	now := time.Now()
+	now := r.now()
 	result := make([]*ModelInfo, 0, len(providerModels))
 
 	for modelID, entry := range providerModels {
@@ -994,6 +1954,7 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 		expiredClients := 0
 		cooldownSuspended := 0
 		otherSuspended := 0
+		quotaAndSuspended := 0
 		if ok && registration != nil {
 			if registration.QuotaExceededClients != nil {
 				for clientID, quotaTime := range registration.QuotaExceededClients {
@@ -1003,20 +1964,27 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 					if p, okProvider := r.clientProviders[clientID]; !okProvider || p != provider {
 						continue
 					}
-					if quotaTime != nil && now.Sub(*quotaTime) < modelQuotaExceededWindow {
+					if recoveryAt, okRecovery := clientQuotaRecoveryAt(registration, clientID, quotaTime); okRecovery && now.Before(recoveryAt) {
 						expiredClients++
 					}
 				}
 			}
 			if registration.SuspendedClients != nil {
-				for clientID, reason := range registration.SuspendedClients {
+				for clientID := range registration.SuspendedClients {
 					if clientID == "" {
 						continue
 					}
 					if p, okProvider := r.clientProviders[clientID]; !okProvider || p != provider {
 						continue
 					}
-					if strings.EqualFold(reason, "quota") {
+					reason, _, active := clientSuspensionActive(registration, clientID, now)
+					if !active {
+						continue
+					}
+					if recoveryAt, okRecovery := clientQuotaRecoveryAt(registration, clientID, registration.QuotaExceededClients[clientID]); okRecovery && now.Before(recoveryAt) {
+						quotaAndSuspended++
+					}
+					if isQuotaSuspension(reason) {
 						cooldownSuspended++
 						continue
 					}
@@ -1026,18 +1994,27 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 		}
 
 		availableClients := entry.count
-		effectiveClients := availableClients - expiredClients - otherSuspended
+		effectiveClients := availableClients - expiredClients - cooldownSuspended - otherSuspended + quotaAndSuspended
 		if effectiveClients < 0 {
 			effectiveClients = 0
 		}
 
 		if effectiveClients > 0 || (availableClients > 0 && (expiredClients > 0 || cooldownSuspended > 0) && otherSuspended == 0) {
+			var cloned *ModelInfo
 			if entry.info != nil {
-				result = append(result, cloneModelInfo(entry.info))
-				continue
+				cloned = cloneModelInfo(entry.info)
+			} else if ok && registration != nil {
+				if registration.InfoByProvider != nil && registration.InfoByProvider[provider] != nil {
+					cloned = cloneModelInfo(registration.InfoByProvider[provider])
+				} else if registration.Info != nil {
+					cloned = cloneModelInfo(registration.Info)
+				}
 			}
-			if ok && registration != nil && registration.Info != nil {
-				result = append(result, cloneModelInfo(registration.Info))
+			if cloned != nil {
+				if entry.supportsWebSearch {
+					cloned.SupportsWebSearch = true
+				}
+				result = append(result, cloned)
 			}
 		}
 	}
@@ -1056,18 +2033,24 @@ func (r *ModelRegistry) GetModelCount(modelID string) int {
 	defer r.mutex.RUnlock()
 
 	if registration, exists := r.models[modelID]; exists {
-		now := time.Now()
+		now := r.now()
 
 		// Count clients that have exceeded quota but haven't recovered yet
 		expiredClients := 0
-		for _, quotaTime := range registration.QuotaExceededClients {
-			if quotaTime != nil && now.Sub(*quotaTime) < modelQuotaExceededWindow {
+		for clientID, quotaTime := range registration.QuotaExceededClients {
+			if recoveryAt, ok := clientQuotaRecoveryAt(registration, clientID, quotaTime); ok && now.Before(recoveryAt) {
 				expiredClients++
 			}
 		}
 		suspendedClients := 0
-		if registration.SuspendedClients != nil {
-			suspendedClients = len(registration.SuspendedClients)
+		for clientID := range registration.SuspendedClients {
+			if _, _, active := clientSuspensionActive(registration, clientID, now); !active {
+				continue
+			}
+			if recoveryAt, ok := clientQuotaRecoveryAt(registration, clientID, registration.QuotaExceededClients[clientID]); ok && now.Before(recoveryAt) {
+				continue
+			}
+			suspendedClients++
 		}
 		result := registration.Count - expiredClients - suspendedClients
 		if result < 0 {
@@ -1135,22 +2118,25 @@ func (r *ModelRegistry) GetModelProviders(modelID string) []string {
 	return result
 }
 
-// GetModelInfo returns ModelInfo, prioritizing provider-specific definition if available.
+// GetModelInfo returns dynamically registered ModelInfo. When provider is non-empty,
+// only active registrations for that provider are returned; when provider is empty,
+// it falls back to the global registration.
 func (r *ModelRegistry) GetModelInfo(modelID, provider string) *ModelInfo {
+	provider = strings.ToLower(strings.TrimSpace(provider))
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
 	if reg, ok := r.models[modelID]; ok && reg != nil {
-		// Try provider specific definition first
-		if provider != "" && reg.InfoByProvider != nil {
+		if provider != "" {
 			if reg.Providers != nil {
-				if count, ok := reg.Providers[provider]; ok && count > 0 {
-					if info, ok := reg.InfoByProvider[provider]; ok && info != nil {
+				if count, okProv := reg.Providers[provider]; okProv && count > 0 && reg.InfoByProvider != nil {
+					if info, okInfo := reg.InfoByProvider[provider]; okInfo && info != nil {
 						return cloneModelInfo(info)
 					}
 				}
 			}
+			return nil
 		}
-		// Fallback to global info (last registered)
+		// Fallback to global info (last registered) when provider is unspecified.
 		return cloneModelInfo(reg.Info)
 	}
 	return nil
@@ -1186,6 +2172,9 @@ func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) 
 		}
 		if model.ContextLength > 0 {
 			result["context_length"] = model.ContextLength
+		}
+		if model.MaxContextLength > 0 {
+			result["max_context_length"] = model.MaxContextLength
 		}
 		if model.MaxCompletionTokens > 0 {
 			result["max_completion_tokens"] = model.MaxCompletionTokens
@@ -1238,11 +2227,19 @@ func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) 
 		if model.Description != "" {
 			result["description"] = model.Description
 		}
-		if model.InputTokenLimit > 0 {
-			result["inputTokenLimit"] = model.InputTokenLimit
+		inputTokenLimit := model.InputTokenLimit
+		if inputTokenLimit <= 0 {
+			inputTokenLimit = model.ContextLength
 		}
-		if model.OutputTokenLimit > 0 {
-			result["outputTokenLimit"] = model.OutputTokenLimit
+		if inputTokenLimit > 0 {
+			result["inputTokenLimit"] = inputTokenLimit
+		}
+		outputTokenLimit := model.OutputTokenLimit
+		if outputTokenLimit <= 0 {
+			outputTokenLimit = model.MaxCompletionTokens
+		}
+		if outputTokenLimit > 0 {
+			result["outputTokenLimit"] = outputTokenLimit
 		}
 		if len(model.SupportedGenerationMethods) > 0 {
 			result["supportedGenerationMethods"] = append([]string(nil), model.SupportedGenerationMethods...)
@@ -1274,20 +2271,31 @@ func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) 
 	}
 }
 
-// CleanupExpiredQuotas removes expired quota tracking entries
+// CleanupExpiredQuotas removes expired quota and bounded suspension entries
 func (r *ModelRegistry) CleanupExpiredQuotas() {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 
-	now := time.Now()
+	now := r.now()
 	invalidated := false
 
 	for modelID, registration := range r.models {
+		if registration == nil {
+			continue
+		}
 		for clientID, quotaTime := range registration.QuotaExceededClients {
-			if quotaTime != nil && now.Sub(*quotaTime) >= modelQuotaExceededWindow {
+			if recoveryAt, ok := clientQuotaRecoveryAt(registration, clientID, quotaTime); ok && !now.Before(recoveryAt) {
 				delete(registration.QuotaExceededClients, clientID)
 				invalidated = true
 				log.Debugf("Cleaned up expired quota tracking for model %s, client %s", modelID, clientID)
+			}
+		}
+		for clientID, deadline := range registration.SuspendedClientDeadlines {
+			if !deadline.IsZero() && !now.Before(deadline) {
+				delete(registration.SuspendedClientDeadlines, clientID)
+				delete(registration.SuspendedClients, clientID)
+				invalidated = true
+				log.Debugf("Cleaned up expired suspension for model %s, client %s", modelID, clientID)
 			}
 		}
 	}
@@ -1307,49 +2315,54 @@ func (r *ModelRegistry) CleanupExpiredQuotas() {
 //   - string: The model ID of the first available model, or empty string if none available
 //   - error: An error if no models are available
 func (r *ModelRegistry) GetFirstAvailableModel(handlerType string) (string, error) {
-
-	// Get all available models for this handler type
-	models := r.GetAvailableModels(handlerType)
+	// Get all available models while preserving canonical ID and creation timestamps
+	// across handler types (e.g., gemini uses "name" without "id" or "created", and
+	// claude formats "created_at" instead of numeric "created").
+	models := r.GetAvailableModelInfos()
 	if len(models) == 0 {
 		return "", fmt.Errorf("no models available for handler type: %s", handlerType)
 	}
 
-	// Sort models by creation timestamp (newest first)
+	// Sort models using a strict weak ordering: models with a creation timestamp
+	// sort before those without, then newest first, with lexicographical ID tie-breaking.
 	sort.Slice(models, func(i, j int) bool {
-		// Extract created timestamps from map
-		createdI, okI := models[i]["created"].(int64)
-		createdJ, okJ := models[j]["created"].(int64)
-		if !okI || !okJ {
-			return false
+		hasCreatedI := models[i].Created != 0
+		hasCreatedJ := models[j].Created != 0
+		if hasCreatedI != hasCreatedJ {
+			return hasCreatedI
 		}
-		return createdI > createdJ
+		if hasCreatedI && models[i].Created != models[j].Created {
+			return models[i].Created > models[j].Created
+		}
+		return models[i].ID < models[j].ID
 	})
 
 	// Find the first model with available clients
 	for _, model := range models {
-		if modelID, ok := model["id"].(string); ok {
-			if count := r.GetModelCount(modelID); count > 0 {
-				return modelID, nil
-			}
+		if model.ID == "" {
+			continue
+		}
+		if count := r.GetModelCount(model.ID); count > 0 {
+			return model.ID, nil
 		}
 	}
 
 	return "", fmt.Errorf("no available clients for any model in handler type: %s", handlerType)
 }
 
-// GetModelsForClient returns the models registered for a specific client.
-// Parameters:
-//   - clientID: The client identifier (typically auth file name or auth ID)
-//
-// Returns:
-//   - []*ModelInfo: List of models registered for this client, nil if client not found
-func (r *ModelRegistry) GetModelsForClient(clientID string) []*ModelInfo {
+// GetModelsAndEpochForClient atomically returns the models registered for clientID along with the client's current registration epoch.
+func (r *ModelRegistry) GetModelsAndEpochForClient(clientID string) ([]*ModelInfo, uint64) {
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
 
+	var epoch uint64
+	if r.clientEpochs != nil {
+		epoch = r.clientEpochs[clientID]
+	}
+
 	modelIDs, exists := r.clientModels[clientID]
 	if !exists || len(modelIDs) == 0 {
-		return nil
+		return nil, epoch
 	}
 
 	// Try to use client-specific model infos first
@@ -1365,15 +2378,36 @@ func (r *ModelRegistry) GetModelsForClient(clientID string) []*ModelInfo {
 
 		// Prefer client's own model info to preserve original type/owned_by
 		if clientInfos != nil {
-			if info, ok := clientInfos[modelID]; ok && info != nil {
+			if info, okInfo := clientInfos[modelID]; okInfo && info != nil {
 				result = append(result, cloneModelInfo(info))
 				continue
 			}
 		}
 		// Fallback to global registry (for backwards compatibility)
-		if reg, ok := r.models[modelID]; ok && reg.Info != nil {
+		if reg, okReg := r.models[modelID]; okReg && reg.Info != nil {
 			result = append(result, cloneModelInfo(reg.Info))
 		}
 	}
-	return result
+	return result, epoch
+}
+
+// ClientRegistrationEpoch returns the current registration epoch for clientID.
+func (r *ModelRegistry) ClientRegistrationEpoch(clientID string) uint64 {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	if r.clientEpochs == nil {
+		return 0
+	}
+	return r.clientEpochs[clientID]
+}
+
+// GetModelsForClient returns the models registered for a specific client.
+// Parameters:
+//   - clientID: The client identifier (typically auth file name or auth ID)
+//
+// Returns:
+//   - []*ModelInfo: List of models registered for this client, nil if client not found
+func (r *ModelRegistry) GetModelsForClient(clientID string) []*ModelInfo {
+	models, _ := r.GetModelsAndEpochForClient(clientID)
+	return models
 }

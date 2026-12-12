@@ -4,12 +4,13 @@
 package claude
 
 import (
-	"encoding/json"
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/misc"
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 )
 
 // ClaudeTokenStorage stores OAuth2 token information for Anthropic Claude API authentication.
@@ -30,6 +31,24 @@ type ClaudeTokenStorage struct {
 
 	// Email is the Anthropic account email address associated with this token.
 	Email string `json:"email"`
+
+	// AccountUUID identifies the Anthropic account returned by OAuth.
+	AccountUUID string `json:"account_uuid,omitempty"`
+
+	// OrganizationUUID identifies the Anthropic organization returned by OAuth.
+	OrganizationUUID string `json:"organization_uuid,omitempty"`
+
+	// OrganizationName is the display name returned by OAuth.
+	OrganizationName string `json:"organization_name,omitempty"`
+
+	// OrganizationType identifies the Anthropic organization plan type returned by OAuth.
+	OrganizationType string `json:"organization_type,omitempty"`
+
+	// RateLimitTier identifies the Anthropic rate-limit tier returned by OAuth.
+	RateLimitTier string `json:"rate_limit_tier,omitempty"`
+
+	// DeviceIDs contains the single device identity assigned to this credential.
+	DeviceIDs []string `json:"claude_device_ids,omitempty"`
 
 	// Type indicates the authentication provider type, always "claude" for this storage.
 	Type string `json:"type"`
@@ -66,24 +85,20 @@ func (ts *ClaudeTokenStorage) SaveTokenToFile(authFilePath string) error {
 		return fmt.Errorf("failed to create directory: %v", err)
 	}
 
-	// Create the token file
-	f, err := os.Create(authFilePath)
-	if err != nil {
-		return fmt.Errorf("failed to create token file: %w", err)
-	}
-	defer func() {
-		_ = f.Close()
-	}()
-
 	// Merge metadata using helper
 	data, errMerge := misc.MergeMetadata(ts, ts.Metadata)
 	if errMerge != nil {
 		return fmt.Errorf("failed to merge metadata: %w", errMerge)
 	}
 
-	// Encode and write the token data as JSON
-	if err = json.NewEncoder(f).Encode(data); err != nil {
-		return fmt.Errorf("failed to write token to file: %w", err)
+	// Encode the token data as JSON before atomically replacing the target file
+	var buf bytes.Buffer
+	if errEncode := json.NewEncoder(&buf).Encode(data); errEncode != nil {
+		return fmt.Errorf("failed to encode token data: %w", errEncode)
+	}
+
+	if errWrite := misc.WriteFileAtomic(authFilePath, buf.Bytes(), 0o600); errWrite != nil {
+		return fmt.Errorf("failed to write token to file: %w", errWrite)
 	}
 	return nil
 }
