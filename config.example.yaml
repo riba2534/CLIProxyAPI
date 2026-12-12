@@ -1273,6 +1273,7 @@ oauth:
   #       match:
   #         - "internal_server_error"
   #       action: "stop-and-cooldown"
+  #     # A 403 TOS_VIOLATION always stops the request, even with a "continue" action.
   #   claude:
   #     - status: 400
   #       match:

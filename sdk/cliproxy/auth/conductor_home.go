@@ -2382,6 +2382,13 @@ func isAntigravityTerminalPolicyStopError(provider string, err error) bool {
 	// Keep explicit upstream denials terminal without classifying an ordinary
 	// timeout, capacity error, or short rate limit as an account refusal.
 	status := statusCodeFromError(err)
+	// An operator who opted into a request-scoped continue action keeps request
+	// failover on a plain 403 denial such as VALIDATION_REQUIRED. The classified
+	// policy stops handled above (TOS_VIOLATION, AI policy blocks, and the local
+	// pool pause) stay terminal regardless of the configured action.
+	if status == http.StatusForbidden && IsRequestScopedContinueError(err) {
+		return false
+	}
 	body := antigravityGoogleRPCErrorBodyFromError(err)
 	rpcErr, hasRPC := antigravity.ParseGoogleInBandRPCError([]byte(body))
 	if hasRPC && rpcErr.HasStrictDenial && (status != http.StatusUnauthorized || rpcErr.StrictDenialReason != "ACCESS_TOKEN_EXPIRED") {
@@ -2403,6 +2410,29 @@ func isAntigravityTerminalPolicyStopError(provider string, err error) bool {
 	default:
 		return false
 	}
+}
+
+// isAntigravityTerminalPolicyStopErrorForAction applies
+// isAntigravityTerminalPolicyStopError to an attempt error that has not been
+// wrapped as a request-scoped continue error yet, so a configured continue
+// action is honored on the attempt that matched it.
+func isAntigravityTerminalPolicyStopErrorForAction(ctx context.Context, provider string, err error, action string, okAction bool) bool {
+	if okAction && !isRequestScopedStop(action, okAction) && requestScopedContinueOverridesAntigravity403(ctx, provider, err) {
+		return false
+	}
+	return isAntigravityTerminalPolicyStopError(provider, err)
+}
+
+// requestScopedContinueOverridesAntigravity403 reports whether a configured
+// request-scoped continue action may override the built-in terminal stop for a
+// 403 denial. Classified policy stops keep failing the request immediately so a
+// continue rule never fans a banned account or a paused pool out across healthy
+// sibling credentials, and a billed credits attempt keeps stopping so a refused
+// account never spends credits on sibling retries.
+func requestScopedContinueOverridesAntigravity403(ctx context.Context, provider string, err error) bool {
+	return statusCodeFromError(err) == http.StatusForbidden &&
+		!AntigravityCreditsRequested(ctx) &&
+		classifyAntigravityPolicyStopForProvider(provider, err) == antigravityPolicyStopNone
 }
 
 // IsAntigravityValidationRequiredError reports whether err is a 403 VALIDATION_REQUIRED challenge.

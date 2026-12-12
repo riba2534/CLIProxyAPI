@@ -360,7 +360,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			m.reportHomeResult(execCtx, result, auth)
 			releaseAttempt()
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
-			if okAction && !isRequestStopError(errPrepare) && !isAntigravityTerminalPolicyStopError(selection.Provider, errPrepare) && !isRequestScopedStop(action, okAction) {
+			if okAction && !isRequestStopError(errPrepare) && !isAntigravityTerminalPolicyStopErrorForAction(execCtx, selection.Provider, errPrepare, action, okAction) && !isRequestScopedStop(action, okAction) {
 				errPrepare = wrapRequestScopedContinueError(errPrepare)
 			}
 			syncPreferredUpstreamError(&upstreamErr, errPrepare)
@@ -553,7 +553,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				selection.End("request_stopped")
 				return cliproxyexecutor.Response{}, errExecute
 			}
-			if isAntigravityTerminalPolicyStopError(selection.Provider, errExecute) {
+			if isAntigravityTerminalPolicyStopErrorForAction(execCtx, selection.Provider, errExecute, action, okAction) {
 				errExecute = annotateTrustedRetryAfterByHint(errExecute)
 				syncPreferredUpstreamError(&upstreamErr, errExecute)
 				lastErr = errExecute
