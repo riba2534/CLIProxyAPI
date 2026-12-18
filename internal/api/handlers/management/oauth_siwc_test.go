@@ -41,6 +41,10 @@ func (s *testSIWCOAuth) GenerateSIWCAuthURL(state, nonce, deviceID, redirect str
 	return codex.NewCodexAuth(nil).GenerateSIWCAuthURL(state, nonce, deviceID, redirect, pkce)
 }
 
+func (s *testSIWCOAuth) GenerateSIWCReauthURL(clientID, state, nonce, deviceID, redirect string, pkce *codex.PKCECodes) (string, error) {
+	return codex.NewCodexAuth(nil).GenerateSIWCReauthURL(clientID, state, nonce, deviceID, redirect, pkce)
+}
+
 func (s *testSIWCOAuth) ExchangeSIWCCodeForTokens(ctx context.Context, code, clientID, redirect, deviceID string, pkce *codex.PKCECodes) (*codex.CodexSIWCTokenData, error) {
 	s.calls.Add(1)
 	s.inputs <- siwcExchangeInput{code, clientID, redirect, deviceID, pkce}
@@ -72,7 +76,7 @@ func setupSIWCFlow(t *testing.T, blocked bool) *siwcFixture {
 	replaceOAuthSessionStoreForTest(t, store)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "codex.json")
-	metadata := map[string]any{"type": "codex", "access_token": "outer", "refresh_token": "outer-refresh", "account_id": "account", "note": "keep", "siwc": map[string]any{"device_id": "e61bbe28-07ef-466d-8e5d-a344f94ab305"}}
+	metadata := map[string]any{"type": "codex", "access_token": "outer", "refresh_token": "outer-refresh", "account_id": "account", "note": "keep", "siwc": map[string]any{"device_id": siwcSavedDeviceID}}
 	if errWrite := codex.WriteJSONFileAtomic(path, metadata); errWrite != nil {
 		t.Fatal(errWrite)
 	}
@@ -142,6 +146,13 @@ func siwcRequest(t *testing.T, router http.Handler, method, path string, body an
 
 func (f *siwcFixture) start(t *testing.T) (string, *siwcBindSession) {
 	t.Helper()
+	return f.startExpectingClient(t, codex.SIWCDynamicClientID)
+}
+
+// startExpectingClient starts a binding and asserts the authorization URL registers
+// dynamically on a first bind, or reuses wantClientID when a registration was issued.
+func (f *siwcFixture) startExpectingClient(t *testing.T, wantClientID string) (string, *siwcBindSession) {
+	t.Helper()
 	w := siwcRequest(t, f.router, http.MethodPost, "/bind", map[string]any{"name": f.auth.FileName})
 	if w.Code != http.StatusOK {
 		t.Fatalf("start: %d %s", w.Code, w.Body.String())
@@ -161,8 +172,14 @@ func (f *siwcFixture) start(t *testing.T) (string, *siwcBindSession) {
 		t.Fatal(errURL)
 	}
 	q := u.Query()
-	if q.Get("client_id") != codex.SIWCDynamicClientID || q.Get("redirect_uri") != codex.SIWCRedirectURI || q.Get("nonce") == "" || q.Get("code_challenge") == "" {
-		t.Fatal("missing SIWC authorization parameters")
+	if q.Get("client_id") != wantClientID || q.Get("redirect_uri") != codex.SIWCRedirectURI || q.Get("nonce") == "" || q.Get("code_challenge") == "" {
+		t.Fatalf("unexpected SIWC authorization parameters: %s", response.URL)
+	}
+	if q.Has("agent_name_hint") != (wantClientID == codex.SIWCDynamicClientID) {
+		t.Fatalf("agent_name_hint does not match the registration mode: %s", response.URL)
+	}
+	if q.Get("ext_agent_host_id") != "urn:uuid:"+siwcSavedDeviceID {
+		t.Fatalf("authorization URL dropped the saved device identity: %s", response.URL)
 	}
 	session, ok := f.store.Get(response.State)
 	if !ok || session.SIWC == nil {
@@ -1417,7 +1434,8 @@ func TestCodexWebUICallbackForwarderRoutesSIWCToV8Callback(t *testing.T) {
 	}
 
 	// 3. SIWC error callback must also route to /v8/management/oauth/callback and fail the SIWC session.
-	errSIWCState, _ := f.start(t)
+	// The bind above issued "oaiapp_issued", so this start is a re-authorization.
+	errSIWCState, _ := f.startExpectingClient(t, "oaiapp_issued")
 	errSIWCQuery := url.Values{
 		"error":             {"access_denied"},
 		"error_description": {"User denied"},
